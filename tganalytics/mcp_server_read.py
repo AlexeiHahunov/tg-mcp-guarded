@@ -458,6 +458,8 @@ async def tg_get_forum_topics(group: str, limit: int = 100) -> dict:
                         "pinned": bool(getattr(t, "pinned", False))} for t in topics]}
 from mcp_channel_publishing import register_read
 register_read(mcp, ctx)
+from mcp_deal_pages import register_read as register_deal_reads
+register_deal_reads(mcp, ctx)
 
 
 if __name__ == "__main__":

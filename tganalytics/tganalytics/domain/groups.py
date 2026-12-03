@@ -88,7 +88,7 @@ def _is_testing_environment():
 
 
 async def _safe_api_call(
-    func, *args, operation_type: str = "api", operation_target_id=None, **kwargs
+    func, *args, operation_type: str = "api", operation_target_id=None, max_retries=3, **kwargs
 ):
     """Helper для условного использования safe_call в зависимости от окружения"""
     if _is_testing_environment():
@@ -103,7 +103,7 @@ async def _safe_api_call(
         logger.debug(f"[PROD] Calling {func_name} via safe_call")
         return await safe_call(
             func, *args, operation_type=operation_type,
-            operation_target_id=operation_target_id, **kwargs
+            operation_target_id=operation_target_id, max_retries=max_retries, **kwargs
         )
 
 

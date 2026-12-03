@@ -9,7 +9,7 @@ import mcp_channel_publishing as mod
 
 
 class MCP:
-    def tool(self):
+    def tool(self, **_):
         return lambda fn: fn
 
 
@@ -30,7 +30,7 @@ def setup(role='ChannelParticipant', rights=None):
             role='ChannelParticipantAdmin'; rights=req.admin_rights
             return NS()
         if req.participant == 'me':
-            return NS(participant=type('ChannelParticipantCreator', (), {})())
+            return NS(participant=type('ChannelParticipantCreator', (), {'user_id': 10})())
         return NS(participant=participant())
     client.side_effect = rpc
     ctx = NS(get_manager=AsyncMock(return_value=NS(client=client)))
@@ -41,6 +41,7 @@ def setup(role='ChannelParticipant', rights=None):
          '_approval_gate':lambda **k:(True,None,{'approval_code':'code'}),
          '_check_recent_duplicate':lambda h:(h in marks,100),
          '_mark_action_executed':lambda h:marks.append(h),
+         '_reserve_action_hash': lambda h: h not in marks and (marks.append(h) is None),
          'CONFIRMATION_PHRASE':'confirmed', 'REQUIRE_CONFIRMATION_TEXT':True}
     return client,ctx,api,marks
 
@@ -158,3 +159,17 @@ async def test_platform_ban_acceptance_is_explicit_and_payload_bound():
     r=await fn(**args,accept_platform_ban_users=True,dry_run=False)
     assert r['success'] and r['after']['admin_rights']['ban_users']
     assert not any(r['after']['admin_rights'].get(k) for k in ['add_admins','edit_messages','delete_messages'])
+
+
+@pytest.mark.asyncio
+async def test_deal_publisher_checks_exact_effective_flags():
+    client, ctx, api, marks = setup()
+    args = await args_for(ctx)
+    fn = mod.register_actions(api)
+    assert (await fn(**args, expected_effective_flags=['post_messages']))['success']
+    r = await fn(**args, expected_effective_flags=['post_messages'], dry_run=False)
+    assert r['success'] and r['read_back_verified'] and marks
+    _, _, _, state = await mod.inspect_member(ctx, args['group'], args['user'],
+        args['expected_channel_id'], args['expected_user_id'], args['expected_actor_id'], include_actor=True)
+    assert state['actor_type'] == 'ChannelParticipantCreator'
+    assert {k for k, v in state['admin_rights'].items() if v} == {'post_messages'}

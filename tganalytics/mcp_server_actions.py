@@ -494,6 +494,23 @@ def _mark_action_executed(action_hash: str, now_ts: float | None = None) -> None
     update_json_dict(IDEMPOTENCY_FILE, _mut)
 
 
+
+def _reserve_action_hash(action_hash: str) -> bool:
+    """Reserve one guarded mutation across concurrent ActionMCP processes."""
+    if not IDEMPOTENCY_ENABLED:
+        return False
+    now = time.time()
+
+    def reserve(state):
+        previous = state.get(action_hash)
+        if isinstance(previous, (int, float)) and now - previous < IDEMPOTENCY_WINDOW_SEC:
+            return False
+        state[action_hash] = now
+        return True
+
+    return update_json_dict(IDEMPOTENCY_FILE, reserve)
+
+
 def _validate_confirmation_text(
     confirmation_text: str, dry_run: bool
 ) -> tuple[bool, str | None]:
@@ -4302,6 +4319,8 @@ from mcp_private_channel import register_actions as register_private_channel
 register_private_channel(globals())
 from mcp_channel_publishing import register_actions
 register_actions(globals())
+from mcp_deal_delivery import register_actions as register_deal_actions
+register_deal_actions(globals())
 
 
 if __name__ == "__main__":

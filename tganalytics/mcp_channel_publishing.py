@@ -19,7 +19,7 @@ def role_digest(role):
     return hashlib.sha256(json.dumps(role, sort_keys=True).encode()).hexdigest()
 
 
-async def inspect_member(ctx, group, user, channel_id, user_id, actor_id):
+async def inspect_member(ctx, group, user, channel_id, user_id, actor_id, *, include_actor=False):
     if (type(channel_id) is not int or channel_id >= -1000000000000
             or type(user_id) is not int or user_id <= 0
             or type(actor_id) is not int or actor_id <= 0):
@@ -44,7 +44,16 @@ async def inspect_member(ctx, group, user, channel_id, user_id, actor_id):
             "participant_type": type(participant).__name__,
             "admin_rights": rights_dict(getattr(participant, "admin_rights", None)),
             "rank": getattr(participant, "rank", None)}
-    return client, channel, member, {"success": True, **role, "state_hash": role_digest(role)}
+    result = {"success": True, **role, "state_hash": role_digest(role)}
+    if include_actor:
+        own = (await _safe_api_call(client, GetParticipantRequest(channel, "me"))).participant
+        if getattr(own, "user_id", None) != actor_id:
+            raise ValueError("Exact channel actor mismatch")
+        result.update(actor_type=type(own).__name__,
+                      actor_rights=rights_dict(getattr(own, "admin_rights", None)),
+                      can_edit_member=type(participant).__name__ != "ChannelParticipantAdmin"
+                      or bool(getattr(participant, "can_edit", False)))
+    return client, channel, member, result
 
 
 def minimal_role(role, enabled, accept_platform_ban_users=False):
@@ -70,6 +79,17 @@ def register_read(mcp, ctx):
             return role
         except Exception as exc:
             return {"success": False, "error": str(exc), "role_unknown": True}
+    @mcp.tool(annotations={"readOnlyHint": True})
+    async def tg_get_deal_channel_publisher_state(expected_channel_id: int,
+            expected_user_id: int, expected_actor_id: int) -> dict:
+        """Read exact actor and member flags in a broadcast channel."""
+        try:
+            _, _, _, state = await inspect_member(ctx, str(expected_channel_id), str(expected_user_id),
+                expected_channel_id, expected_user_id, expected_actor_id, include_actor=True)
+            return state
+        except Exception:
+            return {"success": False, "error_code": "telegram_channel_role_unavailable"}
+
     return tg_get_channel_member_rights
 
 
@@ -81,6 +101,7 @@ def register_actions(api):
             expected_user_id: int, expected_actor_id: int, expected_state_hash: str,
             enabled: bool = True, accept_platform_ban_users: bool = False,
             rollback_of_state_hash: str = "",
+            expected_effective_flags: list[str] | None = None,
             dry_run: bool = True, confirm: bool = False,
             confirmation_text: str = "", approval_code: str = "") -> dict:
         """Grant/revoke only post_messages on an exact broadcast channel.
@@ -104,6 +125,14 @@ def register_actions(api):
             payload["accept_platform_ban_users"] = True
         if rollback_of_state_hash:
             payload["rollback_of_state_hash"] = rollback_of_state_hash
+        if expected_effective_flags is not None:
+            allowed_flags = {"post_messages", "other", "ban_users"} if enabled else set()
+            flags = set(expected_effective_flags)
+            if (not flags <= allowed_flags or len(flags) != len(expected_effective_flags)
+                    or (enabled and "post_messages" not in flags)
+                    or ("ban_users" in flags) != accept_platform_ban_users):
+                return api["_blocked"]("Exact publisher flags are outside supported scope")
+            payload["expected_effective_flags"] = sorted(flags)
         action_hash = api["_hash_payload"](payload)
         ok, error, meta = api["_approval_gate"](action_hash=action_hash,
                                                dry_run=dry_run, approval_code=approval_code)
@@ -118,7 +147,8 @@ def register_actions(api):
         after = None
         try:
             client, channel, member, before = await inspect_member(api["ctx"], group, user,
-                expected_channel_id, expected_user_id, expected_actor_id)
+                expected_channel_id, expected_user_id, expected_actor_id,
+                include_actor=expected_effective_flags is not None)
             if before["state_hash"] != expected_state_hash:
                 raise ValueError("Role changed since read; refresh preview")
             if rollback_of_state_hash:
@@ -138,6 +168,14 @@ def register_actions(api):
             if (type(actor.participant).__name__ != "ChannelParticipantCreator"
                     and not getattr(actor_rights, "add_admins", False)):
                 raise ValueError("Actor cannot manage channel administrators")
+            if expected_effective_flags is not None:
+                own = before["actor_rights"]
+                if (before["actor_type"] != "ChannelParticipantCreator" and
+                        (not before["can_edit_member"] or not own.get("post_messages")
+                         or not own.get("add_admins"))):
+                    raise ValueError("Actor cannot grant the exact publisher role")
+                if no_op and {k for k, v in before["admin_rights"].items() if v} != flags:
+                    raise ValueError("Existing effective publisher flags differ")
             result = {"success": True, "dry_run": dry_run, "before": before,
                       "enabled": enabled, "no_op": no_op, "action_hash": action_hash,
                       "confirmation_text_required": api["CONFIRMATION_PHRASE"] if api["REQUIRE_CONFIRMATION_TEXT"] else None}
@@ -147,13 +185,20 @@ def register_actions(api):
             if no_op:
                 return {**result, "after": before, "read_back_verified": True}
             # Reserve before the RPC. A transport failure can have committed remotely.
-            api["_mark_action_executed"](action_hash)
+            if expected_effective_flags is not None:
+                if not api["_reserve_action_hash"](action_hash):
+                    return {"success": False, "duplicate_blocked": True, "reconciliation_required": True}
+            else:
+                api["_mark_action_executed"](action_hash)
             submitted = True
             await _safe_api_call(client, EditAdminRequest(channel, member,
-                ChatAdminRights(post_messages=True) if enabled else ChatAdminRights(), ""))
+                ChatAdminRights(post_messages=True) if enabled else ChatAdminRights(), ""),
+                max_retries=0 if expected_effective_flags is not None else 3)
             _, _, _, after = await inspect_member(api["ctx"], group, user,
                 expected_channel_id, expected_user_id, expected_actor_id)
             verified = minimal_role(after, enabled, accept_platform_ban_users)
+            if expected_effective_flags is not None:
+                verified = verified and {k for k, v in after["admin_rights"].items() if v} == flags
             return {**result, "success": verified, "submitted": True, "after": after,
                     "read_back_verified": verified, "reconciliation_required": not verified}
         except Exception as exc:

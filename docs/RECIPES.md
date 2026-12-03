@@ -88,3 +88,35 @@ dry-run, одноразовый код и точное подтверждени�
 прочитайте актуальный `buttons` через `tg_get_messages`; проверьте `is_callback`, текст, `row`/`col` и message id. `tg_click_inline_button` выполняет inline callback с обычными dry-run/approval/confirm gates. после вызова прочитайте новый экран бота: timeout callback может сопровождаться уже выполненным действием.
 
 url, web-app и reply-keyboard не являются поддерживаемыми callback-кнопками. для явно заданной последовательности в одном разрешённом диалоге есть `tg_run_bot_steps`: `send_message`, `click_button`, `wait`. после частичного результата сначала установите, на каком шаге находится бот; всю цепочку не повторяйте автоматически. покупка или выдача доступа требуют соответствующих полномочий независимо от формы кнопки.
+
+
+## Owner-approved deal automation
+
+Use `tg_get_deal_dialogs_page` for folders `0` and `1`. Each first page
+returns pinned peers separately. Preserve `next_cursor` through filtered or
+empty pages. Pass the configured numeric owner account on every read. Telegram
+can reorder active chats during a sweep. Restart at both folder heads for the
+next sweep and reread watched message IDs with `tg_get_deal_messages_by_id`.
+Treat a read error or a flood wait as incomplete coverage and keep the cursor.
+
+Use `tg_send_deal_direct_message` from the guarded Actions process for one exact
+human DM or private document. Set `TG_ACTIONS_DEAL_FILE_ROOT` to a directory
+owned by the Actions user with mode `0700`. Stage a mode `0600` regular file
+under that directory and pass its SHA-256. Run the exact request with
+`dry_run=true`. After the caller records the owner's approval for that
+request, use the provider code only after its minimum age and before expiry.
+Keep the same operation ID, recipient, reply ID, text and file digest.
+
+`deal-deliveries.sqlite3` next to the approval file holds reservations and
+message IDs. Keep this journal across process restarts and upgrades. If a
+response is lost, check `tg_get_deal_delivery` and the message by exact ID.
+For documents, `tg_get_deal_document_digest` checks the delivered bytes. An
+unresolved reservation needs evidence of the outcome before another send.
+Keep the strict allowlist and write guards enabled. Use a separate configured
+Actions session or the Actions copy profile if the direct session is locked.
+
+For publishing grants, `tg_get_deal_channel_publisher_state` reads the actor
+and target in the exact broadcast channel. Bind `expected_effective_flags`
+and `expected_state_hash` in the preview and apply. Check the effective flags
+after the RPC. The publisher operation is scoped to the supported posting
+role and any expressly approved, supported platform flags.
