@@ -9,6 +9,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import secrets
 import time
 from pathlib import Path
@@ -523,6 +524,17 @@ def _validate_confirmation_text(
     )
 
 
+def _approval_storage_key(code: str) -> str:
+    return "sha256:" + hash_payload({"approval_code": code})
+
+
+def _migrate_approval_key(value: str) -> str:
+    # Existing unexpired previews keep working on the next atomic state write.
+    if re.fullmatch(r"sha256:[0-9a-f]{64}", value):
+        return value
+    return _approval_storage_key(value)
+
+
 def _load_approvals_state() -> dict[str, dict[str, Any]]:
     raw = load_json_dict(APPROVAL_FILE)
     state: dict[str, dict[str, Any]] = {}
@@ -542,7 +554,7 @@ def _load_approvals_state() -> dict[str, dict[str, Any]]:
             issued = float(issued_at) if issued_at is not None else 0.0
         except Exception:
             issued = 0.0
-        state[code] = {"digest": digest, "expires_at": exp, "issued_at": issued}
+        state[_migrate_approval_key(code)] = {"digest": digest, "expires_at": exp, "issued_at": issued}
     return state
 
 
@@ -564,7 +576,7 @@ def _save_approvals_state(state: dict[str, dict[str, Any]]) -> None:
             issued = float(issued_at) if issued_at is not None else 0.0
         except Exception:
             issued = 0.0
-        normalized[code] = {"digest": digest, "expires_at": exp, "issued_at": issued}
+        normalized[_migrate_approval_key(code)] = {"digest": digest, "expires_at": exp, "issued_at": issued}
 
     def _mut(current: dict[str, Any]) -> None:
         current.clear()
@@ -578,9 +590,9 @@ def _trim_approvals(
 ) -> dict[str, dict[str, Any]]:
     now = now_ts if now_ts is not None else time.time()
     return {
-        code: item
+        _migrate_approval_key(code): item
         for code, item in state.items()
-        if isinstance(item, dict) and float(item.get("expires_at", 0)) > now
+        if isinstance(code, str) and isinstance(item, dict) and float(item.get("expires_at", 0)) > now
     }
 
 
@@ -592,7 +604,7 @@ def _issue_approval(payload_hash: str, now_ts: float | None = None) -> dict[str,
 
     def _mut(state: dict[str, Any]) -> None:
         trimmed = _trim_approvals(state, now_ts=now)
-        trimmed[code] = {
+        trimmed[_approval_storage_key(code)] = {
             "digest": payload_hash,
             "expires_at": expires_at,
             "issued_at": float(now),
@@ -628,7 +640,8 @@ def _consume_approval(
                 "Run the same action with dry_run=true first.",
             )
 
-        item = state.get(code)
+        key = _approval_storage_key(code)
+        item = state.get(key)
         if not item:
             return False, "Execution blocked: approval_code is invalid or expired."
         if item.get("digest") != payload_hash:
@@ -647,7 +660,7 @@ def _consume_approval(
                 f"Wait {wait_sec}s and verify preview against existing user authorization before execute.",
             )
 
-        state.pop(code, None)
+        state.pop(key, None)
         return True, None
 
     return update_json_dict(APPROVAL_FILE, _mut)
