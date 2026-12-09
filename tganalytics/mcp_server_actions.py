@@ -9,12 +9,14 @@ import asyncio
 import base64
 import json
 import os
+import re
 import secrets
 import time
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from dotenv import load_dotenv
+from pydantic import Field
 
 load_dotenv(dotenv_path=os.environ.get("TG_ENV_FILE") or None)
 
@@ -58,6 +60,7 @@ from tganalytics.domain.bot_workflow import (  # noqa: E402
     public_button_options as _public_button_options,
     select_button_option as _select_button_option,
 )
+from tganalytics.infra.reply_budget import LocalQuotaExceeded
 from tganalytics.infra.paths import resolve_state_path  # noqa: E402
 
 from tganalytics.infra.limiter import get_rate_limiter, safe_call  # noqa: E402
@@ -498,6 +501,35 @@ def _mark_action_executed(action_hash: str, now_ts: float | None = None) -> None
     update_json_dict(IDEMPOTENCY_FILE, _mut)
 
 
+def _send_result(receipt: dict, action_hash: str, **fields: Any) -> dict:
+    # A successful RPC without a usable receipt can still have sent the message.
+    _mark_action_executed(action_hash)
+    message_id = receipt["message_id"]
+    if type(message_id) is not int or message_id <= 0:
+        return _blocked(
+            "Telegram returned no message ID. Check the target before retrying.",
+            error_code="delivery_receipt_unavailable", action_hash=action_hash, **fields,
+        )
+    return {"success": True, "message_id": message_id, "action_hash": action_hash, **fields}
+
+
+
+def _reserve_action_hash(action_hash: str) -> bool:
+    """Reserve one guarded mutation across concurrent ActionMCP processes."""
+    if not IDEMPOTENCY_ENABLED:
+        return False
+    now = time.time()
+
+    def reserve(state):
+        previous = state.get(action_hash)
+        if isinstance(previous, (int, float)) and now - previous < IDEMPOTENCY_WINDOW_SEC:
+            return False
+        state[action_hash] = now
+        return True
+
+    return update_json_dict(IDEMPOTENCY_FILE, reserve)
+
+
 def _validate_confirmation_text(
     confirmation_text: str, dry_run: bool
 ) -> tuple[bool, str | None]:
@@ -508,6 +540,17 @@ def _validate_confirmation_text(
         min_confirmation_text_len=MIN_CONFIRMATION_TEXT_LEN,
         confirmation_phrase=CONFIRMATION_PHRASE,
     )
+
+
+def _approval_storage_key(code: str) -> str:
+    return "sha256:" + hash_payload({"approval_code": code})
+
+
+def _migrate_approval_key(value: str) -> str:
+    # Existing unexpired previews keep working on the next atomic state write.
+    if re.fullmatch(r"sha256:[0-9a-f]{64}", value):
+        return value
+    return _approval_storage_key(value)
 
 
 def _load_approvals_state() -> dict[str, dict[str, Any]]:
@@ -529,7 +572,7 @@ def _load_approvals_state() -> dict[str, dict[str, Any]]:
             issued = float(issued_at) if issued_at is not None else 0.0
         except Exception:
             issued = 0.0
-        state[code] = {"digest": digest, "expires_at": exp, "issued_at": issued}
+        state[_migrate_approval_key(code)] = {"digest": digest, "expires_at": exp, "issued_at": issued}
     return state
 
 
@@ -551,7 +594,7 @@ def _save_approvals_state(state: dict[str, dict[str, Any]]) -> None:
             issued = float(issued_at) if issued_at is not None else 0.0
         except Exception:
             issued = 0.0
-        normalized[code] = {"digest": digest, "expires_at": exp, "issued_at": issued}
+        normalized[_migrate_approval_key(code)] = {"digest": digest, "expires_at": exp, "issued_at": issued}
 
     def _mut(current: dict[str, Any]) -> None:
         current.clear()
@@ -565,9 +608,9 @@ def _trim_approvals(
 ) -> dict[str, dict[str, Any]]:
     now = now_ts if now_ts is not None else time.time()
     return {
-        code: item
+        _migrate_approval_key(code): item
         for code, item in state.items()
-        if isinstance(item, dict) and float(item.get("expires_at", 0)) > now
+        if isinstance(code, str) and isinstance(item, dict) and float(item.get("expires_at", 0)) > now
     }
 
 
@@ -579,7 +622,7 @@ def _issue_approval(payload_hash: str, now_ts: float | None = None) -> dict[str,
 
     def _mut(state: dict[str, Any]) -> None:
         trimmed = _trim_approvals(state, now_ts=now)
-        trimmed[code] = {
+        trimmed[_approval_storage_key(code)] = {
             "digest": payload_hash,
             "expires_at": expires_at,
             "issued_at": float(now),
@@ -615,7 +658,8 @@ def _consume_approval(
                 "Run the same action with dry_run=true first.",
             )
 
-        item = state.get(code)
+        key = _approval_storage_key(code)
+        item = state.get(key)
         if not item:
             return False, "Execution blocked: approval_code is invalid or expired."
         if item.get("digest") != payload_hash:
@@ -631,10 +675,10 @@ def _consume_approval(
             return (
                 False,
                 "Execution blocked: approval_code is too fresh right after dry_run. "
-                f"Wait {wait_sec}s and ask human to verify preview before execute.",
+                f"Wait {wait_sec}s and verify preview against existing user authorization before execute.",
             )
 
-        state.pop(code, None)
+        state.pop(key, None)
         return True, None
 
     return update_json_dict(APPROVAL_FILE, _mut)
@@ -1025,6 +1069,59 @@ def _create_leave_dialog_batch_record(
 
 
 @mcp.tool()
+async def tg_migrate_basic_group(
+    group: str,
+    expected_title: str,
+    dry_run: bool = True,
+    confirm: bool = False,
+    confirmation_text: str = "",
+    approval_code: str = "",
+) -> dict:
+    """Irreversibly upgrade an exact basic group to a private supergroup.
+
+    Does not change members, permissions, allowlists or automation targets.
+    Always reconcile an uncertain result before another attempt.
+    """
+    if not (group.startswith("-") and group[1:].isdigit()) or not expected_title.strip():
+        return _blocked("Exact negative group ID and expected_title required")
+    allowed, error = _check_action_preconditions(
+        group, dry_run=dry_run, confirm=confirm, confirmation_text=confirmation_text
+    )
+    if not allowed:
+        return _blocked(error or "preconditions failed")
+    action_hash = _hash_payload({"action": "migrate_basic_group", "target": group,
+                                 "expected_title": expected_title})
+    ok, error, meta = _approval_gate(action_hash=action_hash, dry_run=dry_run,
+                                     approval_code=approval_code)
+    if not ok:
+        return _blocked(error or "approval blocked")
+    if not dry_run:
+        duplicate, retry = _check_recent_duplicate(action_hash)
+        if duplicate:
+            return {"success": False, "duplicate_blocked": True,
+                    "retry_after_sec": retry, "error": "Reconcile prior migration; no forced retry."}
+    manager = await ctx.get_manager()
+    try:
+        # Validate permissions before reserving an irreversible execution.
+        preview = await manager.migrate_basic_group(group, expected_title, dry_run=True)
+        if not preview.get("success"):
+            return preview
+        if dry_run:
+            result = preview
+        else:
+            _mark_action_executed(action_hash)
+            result = await manager.migrate_basic_group(group, expected_title, dry_run=False)
+    except Exception as exc:
+        return {"success": False, "error": str(exc), "dry_run": dry_run,
+                "reconciliation_required": not dry_run, "action_hash": action_hash}
+    if dry_run and meta:
+        result.update(meta)
+    result["action_hash"] = action_hash
+    result["confirmation_text_required"] = CONFIRMATION_PHRASE if REQUIRE_CONFIRMATION_TEXT else None
+    return result
+
+
+@mcp.tool()
 async def tg_create_private_group(
     title: str,
     users: list[str] | None = None,
@@ -1041,8 +1138,8 @@ async def tg_create_private_group(
     if not clean_title:
         return _blocked("title is empty")
     group_kind = str(kind or "basic").strip().lower()
-    if group_kind not in {"basic", "supergroup"}:
-        return _blocked("kind must be 'basic' or 'supergroup'")
+    if group_kind not in {"basic", "supergroup", "forum"}:
+        return _blocked("kind must be 'basic', 'supergroup' or 'forum'")
 
     can_run, error = _check_action_preconditions(
         clean_title,
@@ -1107,6 +1204,112 @@ async def tg_create_private_group(
         CONFIRMATION_PHRASE if REQUIRE_CONFIRMATION_TEXT else None
     )
     return result
+
+
+
+@mcp.tool()
+async def tg_create_forum_topic(
+    group: str, title: str, dry_run: bool = True, confirm: bool = False,
+    confirmation_text: str = "", approval_code: str = "",
+) -> dict:
+    """Create one topic in an exact private forum; reconcile unknown effects before retry."""
+    from tganalytics.infra.forum_schema import CreateForumTopicRequest
+    if not (group.startswith("-100") and group[1:].isdigit()) or not 0 < len(title.strip()) <= 128:
+        return _blocked("Exact supergroup ID and title (1..128 characters) required")
+    can_run, error = _check_action_preconditions(group, dry_run=dry_run, confirm=confirm,
+                                                confirmation_text=confirmation_text)
+    if not can_run:
+        return _blocked(error or "preconditions failed")
+    action_hash = _hash_payload({"action": "create_forum_topic", "target": group, "title": title.strip()})
+    ok, error, meta = _approval_gate(action_hash=action_hash, dry_run=dry_run, approval_code=approval_code)
+    if not ok:
+        return _blocked(error or "approval blocked")
+    manager = await ctx.get_manager()
+    entity = await manager._resolve_target_entity(group)
+    if not getattr(entity, "forum", False) or not getattr(entity, "creator", False):
+        return _blocked("Target must be an owner-created forum")
+    if dry_run:
+        return {"success": True, "dry_run": True, "target": group, "title": title.strip(),
+                "action_hash": action_hash, "confirmation_text_required": CONFIRMATION_PHRASE, **(meta or {})}
+    duplicate, retry = _check_recent_duplicate(action_hash)
+    if duplicate:
+        return {"success": False, "duplicate_blocked": True, "retry_after_sec": retry}
+    _mark_action_executed(action_hash)
+    try:
+        updates = await safe_call(ctx.client, CreateForumTopicRequest(channel=entity, title=title.strip()), operation_type="group_msg")
+        ids = [u.message.id for u in getattr(updates, "updates", []) if getattr(getattr(u, "message", None), "action", None).__class__.__name__ == "MessageActionTopicCreate"]
+        return {"success": bool(ids), "dry_run": False, "target": group, "topic_id": ids[0] if ids else None,
+                "reconciliation_required": not bool(ids), "action_hash": action_hash}
+    except Exception as exc:
+        return {"success": False, "error": str(exc), "reconciliation_required": True, "action_hash": action_hash}
+
+
+@mcp.tool()
+async def tg_edit_forum_topic(
+    group: str, topic_id: int, expected_title: str, title: str | None = None,
+    closed: bool | None = None, hidden: bool | None = None, pinned: bool | None = None,
+    dry_run: bool = True, confirm: bool = False,
+    confirmation_text: str = "", approval_code: str = "",
+) -> dict:
+    """Reversibly rename, close, hide General or pin an exact owner forum topic.
+
+    History is preserved. Read current title first. Unknown outcomes require
+    independent topic readback before any retry; no force-resend override.
+    """
+    from tganalytics.infra.forum_schema import (
+        EditForumTopicRequest, GetForumTopicsByIDRequest, UpdatePinnedForumTopicRequest,
+    )
+    if (not (group.startswith("-100") and group[1:].isdigit()) or topic_id < 1
+            or not expected_title or all(v is None for v in (title, closed, hidden, pinned))
+            or (title is not None and not 0 < len(title.strip()) <= 128)
+            or (hidden is not None and topic_id != 1)):
+        return _blocked("Exact forum/topic, expected title and valid change required; only General may be hidden")
+    can_run, error = _check_action_preconditions(
+        group, dry_run=dry_run, confirm=confirm, confirmation_text=confirmation_text)
+    if not can_run:
+        return _blocked(error or "preconditions failed")
+    payload = dict(action="edit_forum_topic", target=group, topic_id=topic_id,
+                   expected_title=expected_title, title=title.strip() if title is not None else None,
+                   closed=closed, hidden=hidden, pinned=pinned)
+    action_hash = _hash_payload(payload)
+    ok, error, meta = _approval_gate(action_hash=action_hash, dry_run=dry_run, approval_code=approval_code)
+    if not ok:
+        return _blocked(error or "approval blocked")
+    manager = await ctx.get_manager()
+    entity = await manager._resolve_target_entity(group)
+    if not getattr(entity, "forum", False) or not getattr(entity, "creator", False):
+        return _blocked("Target must be an owner-created forum")
+    current = await safe_call(ctx.client, GetForumTopicsByIDRequest(channel=entity, topics=[topic_id]), operation_type="api")
+    topic = next((t for t in current.topics if t.id == topic_id), None)
+    if topic is None or getattr(topic, "title", None) != expected_title:
+        return _blocked("Topic missing or changed; read current source before a new preview")
+    if dry_run:
+        return dict(success=True, dry_run=True, changes=payload, action_hash=action_hash,
+                    confirmation_text_required=CONFIRMATION_PHRASE, **(meta or {}))
+    duplicate, retry = _check_recent_duplicate(action_hash)
+    if duplicate:
+        return dict(success=False, duplicate_blocked=True, retry_after_sec=retry)
+    # Fence all attempted effects, including partial RPC success / lost responses.
+    _mark_action_executed(action_hash)
+    try:
+        # Telegram requires closing separately from title/visibility changes.
+        if title is not None:
+            await safe_call(ctx.client, EditForumTopicRequest(
+                channel=entity, topic_id=topic_id, title=payload["title"]),
+                operation_type="group_msg", max_retries=0)
+        if closed is not None:
+            await safe_call(ctx.client, EditForumTopicRequest(
+                channel=entity, topic_id=topic_id, closed=closed), operation_type="group_msg", max_retries=0)
+        if hidden is not None:
+            await safe_call(ctx.client, EditForumTopicRequest(
+                channel=entity, topic_id=topic_id, hidden=hidden), operation_type="group_msg", max_retries=0)
+        if pinned is not None:
+            await safe_call(ctx.client, UpdatePinnedForumTopicRequest(
+                channel=entity, topic_id=topic_id, pinned=pinned), operation_type="group_msg", max_retries=0)
+        return dict(success=True, dry_run=False, target=group, topic_id=topic_id,
+                    action_hash=action_hash, independent_readback_required=True)
+    except Exception as exc:
+        return dict(success=False, error=str(exc), reconciliation_required=True, action_hash=action_hash)
 
 
 @mcp.tool()
@@ -1788,8 +1991,12 @@ async def tg_send_message(
     confirmation_text: str = "",
     approval_code: str = "",
     force_resend: bool = False,
+    reply_to_message_id: Annotated[int, Field(strict=True, ge=0)] = 0,
 ) -> dict:
-    """Send message with policy gates (confirm + confirmation_text + idempotency)."""
+    """Send a message, optionally as a reply, and return its Telegram message_id.
+
+    Execution requires the configured confirmation and matching dry-run approval.
+    """
     can_run, error = _check_action_preconditions(
         group,
         dry_run=dry_run,
@@ -1797,7 +2004,9 @@ async def tg_send_message(
         confirmation_text=confirmation_text,
     )
     if not can_run:
-        return _blocked(error or "preconditions failed")
+        return _blocked(error or "preconditions failed", sent=False)
+    if type(reply_to_message_id) is not int or reply_to_message_id < 0:
+        return _blocked("reply_to_message_id must be a nonnegative integer")
 
     clean_text = (message_text or "").strip()
     if not clean_text:
@@ -1809,13 +2018,10 @@ async def tg_send_message(
             "error": f"message_text is too long ({len(clean_text)} > {MAX_MESSAGE_LEN})",
         }
 
-    action_hash = _hash_payload(
-        {
-            "action": "send_message",
-            "target": _normalize_target(group),
-            "text": clean_text,
-        }
-    )
+    reply = {"reply_to_message_id": reply_to_message_id} if reply_to_message_id else {}
+    action_hash = _hash_payload({
+        "action": "send_message", "target": _normalize_target(group), "text": clean_text, **reply,
+    })
 
     approval_ok, approval_error, approval_meta = _approval_gate(
         action_hash=action_hash,
@@ -1823,7 +2029,7 @@ async def tg_send_message(
         approval_code=approval_code,
     )
     if not approval_ok:
-        return _blocked(approval_error or "approval gate blocked")
+        return _blocked(approval_error or "approval gate blocked", sent=False)
 
     if dry_run:
         result = {
@@ -1832,6 +2038,7 @@ async def tg_send_message(
             "target": group,
             "message_len": len(clean_text),
             "action_hash": action_hash,
+            **reply,
             "confirmation_text_required": (
                 CONFIRMATION_PHRASE if REQUIRE_CONFIRMATION_TEXT else None
             ),
@@ -1853,15 +2060,15 @@ async def tg_send_message(
             }
 
     manager = await ctx.get_manager()
-    sent = await manager.send_message(group, clean_text)
-    if sent:
-        _mark_action_executed(action_hash)
-        return {
-            "success": True,
-            "target": group,
-            "message_len": len(clean_text),
-            "action_hash": action_hash,
-        }
+    try:
+        options = {"reply_to": reply_to_message_id} if reply_to_message_id else {}
+        sent = await manager.send_message_receipt(group, clean_text, **options)
+    except LocalQuotaExceeded as exc:
+        return {"success": False, "target": group, "action_hash": action_hash,
+                "error_code": "local_quota_exceeded", "error": str(exc),
+                "sent": False}
+    if sent is not None:
+        return _send_result(sent, action_hash, target=group, message_len=len(clean_text), **reply)
 
     return {
         "success": False,
@@ -2381,8 +2588,13 @@ async def tg_send_file(
     confirmation_text: str = "",
     approval_code: str = "",
     force_resend: bool = False,
+    force_document: bool = False,
+    reply_to_message_id: Annotated[int, Field(strict=True, ge=0)] = 0,
 ) -> dict:
-    """Send local file with policy gates (confirm + confirmation_text + idempotency)."""
+    """Send a local file, optionally as a reply, and return its Telegram message_id.
+
+    Execution requires the configured confirmation and matching dry-run approval.
+    """
     can_run, error = _check_action_preconditions(
         group,
         dry_run=dry_run,
@@ -2390,7 +2602,12 @@ async def tg_send_file(
         confirmation_text=confirmation_text,
     )
     if not can_run:
-        return _blocked(error or "preconditions failed")
+        return _blocked(error or "preconditions failed", sent=False)
+    if type(reply_to_message_id) is not int or reply_to_message_id < 0:
+        return _blocked("reply_to_message_id must be a nonnegative integer")
+
+    if type(force_document) is not bool:
+        return _blocked("force_document must be a bool")
 
     path = (file_path or "").strip()
     if not path:
@@ -2416,16 +2633,19 @@ async def tg_send_file(
         }
 
     stat = os.stat(path)
-    action_hash = _hash_payload(
-        {
-            "action": "send_file",
-            "target": _normalize_target(group),
-            "file_path": os.path.abspath(path),
-            "file_size": int(stat.st_size),
-            "file_mtime_ns": int(stat.st_mtime_ns),
-            "caption": clean_caption,
-        }
-    )
+    reply = {"reply_to_message_id": reply_to_message_id} if reply_to_message_id else {}
+    payload = {
+        "action": "send_file",
+        "target": _normalize_target(group),
+        "file_path": os.path.abspath(path),
+        "file_size": int(stat.st_size),
+        "file_mtime_ns": int(stat.st_mtime_ns),
+        "caption": clean_caption,
+        **reply,
+    }
+    if force_document:
+        payload["force_document"] = True
+    action_hash = _hash_payload(payload)
 
     approval_ok, approval_error, approval_meta = _approval_gate(
         action_hash=action_hash,
@@ -2433,7 +2653,7 @@ async def tg_send_file(
         approval_code=approval_code,
     )
     if not approval_ok:
-        return _blocked(approval_error or "approval gate blocked")
+        return _blocked(approval_error or "approval gate blocked", sent=False)
 
     if dry_run:
         result = {
@@ -2443,7 +2663,9 @@ async def tg_send_file(
             "file_path": path,
             "file_size_mb": round(file_size_mb, 3),
             "caption_len": len(clean_caption),
+            "force_document": force_document,
             "action_hash": action_hash,
+            **reply,
             "confirmation_text_required": (
                 CONFIRMATION_PHRASE if REQUIRE_CONFIRMATION_TEXT else None
             ),
@@ -2465,17 +2687,20 @@ async def tg_send_file(
             }
 
     manager = await ctx.get_manager()
-    sent = await manager.send_file(group, path, caption=clean_caption)
-    if sent:
-        _mark_action_executed(action_hash)
-        return {
-            "success": True,
-            "target": group,
-            "file_path": path,
-            "file_size_mb": round(file_size_mb, 3),
-            "caption_len": len(clean_caption),
-            "action_hash": action_hash,
-        }
+    options = {"force_document": True} if force_document else {}
+    if reply_to_message_id:
+        options["reply_to"] = reply_to_message_id
+    try:
+        sent = await manager.send_file_receipt(group, path, caption=clean_caption, **options)
+    except LocalQuotaExceeded as exc:
+        return {"success": False, "target": group, "action_hash": action_hash,
+                "error_code": "local_quota_exceeded", "error": str(exc), "sent": False}
+    if sent is not None:
+        return _send_result(
+            sent, action_hash, target=group, file_path=path,
+            file_size_mb=round(file_size_mb, 3), caption_len=len(clean_caption),
+            force_document=force_document, **reply,
+        )
 
     return {
         "success": False,
@@ -4046,6 +4271,7 @@ async def tg_get_actions_policy() -> dict[str, Any]:
         "enforce_action_process": os.environ.get("TG_ENFORCE_ACTION_PROCESS", "1")
         == "1",
         "group_msg_usage": limiter_stats.get("group_msg_usage"),
+        "conversation_reply_budget": limiter_stats.get("conversation_reply_budget"),
         "circuit_breaker": limiter_stats.get("circuit_breaker"),
         "destructive_actions_require_confirm": True,
         "default_dry_run_for_member_actions": True,
@@ -4054,7 +4280,7 @@ async def tg_get_actions_policy() -> dict[str, Any]:
         "session_path_conflict": session_path_status.get("conflict"),
         "recommended_write_flow": [
             "1) Call write tool with dry_run=true to preview and get approval_code.",
-            "2) Ask user for exact confirmation_text phrase in this thread.",
+            "2) Verify existing user authorization covers this exact action; ask only if it does not.",
             "3) Execute same payload with confirm=true + confirmation_text + approval_code.",
             "4) Handle duplicate_blocked by waiting or using force_resend=true intentionally.",
         ],
@@ -4091,6 +4317,54 @@ async def tg_get_stats() -> dict:
 async def tg_auth_status() -> dict:
     """Check whether current/default Telegram session is authorized."""
     return await ctx.auth_status()
+
+
+@mcp.tool()
+async def tg_send_rich_message(
+    group: str, rich_message: dict, operation_id: str, expected_actor_id: int,
+    expected_sender_id: int, send_as_id: int, reply_to_msg_id: int = 0,
+    discussion_channel: str = "", channel_post_id: int = 0,
+    dry_run: bool = True, confirm: bool = False,
+    confirmation_text: str = "", approval_code: str = "",
+) -> dict:
+    """Publish one complete native rich message; no splitting or fallback.
+
+    rich_message is an exact InputRichMessage/PageBlock/Text constructor tree.
+    Preview binds account, numeric target, send-as, optional verified linked root,
+    ordered blocks/media references and operation_id. Preserve this operation id
+    after an unknown response; use tg_reconcile_rich_message before any retry.
+    Existing ActionMCP allowlist/approval/process/confirmation guards apply.
+    """
+    from mcp_rich_publication import send_rich
+    try:
+        return await send_rich(globals(), group=group, rich_message=rich_message,
+            operation_id=operation_id, expected_actor_id=expected_actor_id,
+            expected_sender_id=expected_sender_id, send_as_id=send_as_id,
+            reply_to_msg_id=reply_to_msg_id, discussion_channel=discussion_channel,
+            channel_post_id=channel_post_id, dry_run=dry_run, confirm=confirm,
+            confirmation_text=confirmation_text, approval_code=approval_code)
+    except Exception as error:
+        return {"success": False, "error_code": "rich_action_failed",
+                "error_type": type(error).__name__, "reconciliation_required": not dry_run}
+
+
+@mcp.tool()
+async def tg_reconcile_rich_message(group: str, operation_id: str, message_id: int) -> dict:
+    """Read exact full rich message and reconcile reserved operation. Never sends.
+
+    Match target, sender, reply root and complete ordered block content. Missing
+    or mismatched evidence remains unknown, without authorizing automatic retry.
+    """
+    from mcp_rich_publication import reconcile_rich
+    return await reconcile_rich(globals(), group, operation_id, message_id)
+
+
+from mcp_private_channel import register_actions as register_private_channel
+register_private_channel(globals())
+from mcp_channel_publishing import register_actions
+register_actions(globals())
+from mcp_deal_delivery import register_actions as register_deal_actions
+register_deal_actions(globals())
 
 
 if __name__ == "__main__":

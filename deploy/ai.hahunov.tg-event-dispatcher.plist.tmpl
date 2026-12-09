@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>ai.hahunov.tg-event-dispatcher</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__PYTHON__</string>
+        <string>__RELEASE_DIR__/scripts/telegram_event_dispatcher.py</string>
+        <string>--bb</string>
+        <string>__BB_CLI__</string>
+        <string>--project</string>
+        <string>__BB_PROJECT_ID__</string>
+        <string>--workspace</string>
+        <string>__BB_WORKSPACE__</string>
+        <string>--machine</string>
+        <string>__BB_MACHINE_ID__</string>
+        <string>--event-socket</string>
+        <string>__EVENT_SOCKET__</string>
+        <string>--state-dir</string>
+        <string>__DISPATCHER_STATE_DIR__</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>__BB_WORKSPACE__</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>TG_EVENT_ACCOUNT_ID</key>
+        <string>__TG_EVENT_ACCOUNT_ID__</string>
+        <key>TG_MATERIALS_CHANNEL_ID</key>
+        <string>__TG_MATERIALS_CHANNEL_ID__</string>
+        <key>PATH</key>
+        <string>__LOCAL_BIN__:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+    <key>StandardOutPath</key>
+    <string>__DISPATCHER_STATE_DIR__/dispatcher.log</string>
+    <key>StandardErrorPath</key>
+    <string>__DISPATCHER_STATE_DIR__/dispatcher.log</string>
+    <key>Umask</key>
+    <integer>63</integer>
+</dict>
+</plist>

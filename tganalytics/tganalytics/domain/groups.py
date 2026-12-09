@@ -1,7 +1,8 @@
 from .bot_workflow import message_button_options, public_button_options
+from .read_outcome import MessageReadError, read_error
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Union
 
 from telethon import TelegramClient
@@ -13,6 +14,7 @@ from telethon.errors.rpcerrorlist import (
 from telethon.tl.types import Channel, Chat, User
 
 from tganalytics.infra.limiter import safe_call, smart_pause
+from tganalytics.infra.reply_budget import LocalQuotaExceeded
 
 # Настройка логирования
 logging.basicConfig(level=logging.INFO)
@@ -85,7 +87,9 @@ def _is_testing_environment():
     )
 
 
-async def _safe_api_call(func, *args, operation_type: str = "api", **kwargs):
+async def _safe_api_call(
+    func, *args, operation_type: str = "api", operation_target_id=None, max_retries=3, **kwargs
+):
     """Helper для условного использования safe_call в зависимости от окружения"""
     if _is_testing_environment():
         # В тестах используем прямые вызовы для совместимости с моками
@@ -97,7 +101,16 @@ async def _safe_api_call(func, *args, operation_type: str = "api", **kwargs):
         # В продакшене используем safe_call для анти-спам защиты
         func_name = func.__name__ if hasattr(func, "__name__") else "function"
         logger.debug(f"[PROD] Calling {func_name} via safe_call")
-        return await safe_call(func, operation_type=operation_type, *args, **kwargs)
+        return await safe_call(
+            func, *args, operation_type=operation_type,
+            operation_target_id=operation_target_id, max_retries=max_retries, **kwargs
+        )
+
+
+def _send_receipt(sent) -> dict:
+    date = getattr(sent, "date", None)
+    return {"ok": True, "message_id": getattr(sent, "id", None),
+            "date": date.isoformat() if isinstance(date, datetime) else None}
 
 
 class GroupManager:
@@ -135,6 +148,8 @@ class GroupManager:
         self,
         group_identifier: Union[str, int],
         allow_users: bool = False,
+        *,
+        raise_read_errors: bool = False,
     ) -> Optional[Union[Channel, Chat, User]]:
         """Resolve a readable dialog target for history/info operations.
 
@@ -146,18 +161,21 @@ class GroupManager:
                 by_title = await self._resolve_dialog_entity_by_title(
                     group_identifier,
                     allow_users=allow_users,
+                    raise_read_errors=raise_read_errors,
                 )
                 if by_title:
                     return by_title
+                if raise_read_errors:
+                    raise MessageReadError("unavailable", "peer_unresolved", "resolve")
+            if raise_read_errors:
+                raise MessageReadError("unavailable", "invalid_peer", "resolve")
             logger.error(f"Validation failed: {error_msg}")
             return None
 
         try:
             if isinstance(group_identifier, int):
                 entity_id: Union[str, int] = group_identifier
-            elif isinstance(group_identifier, str) and (
-                group_identifier.startswith("-") and group_identifier[1:].isdigit()
-            ):
+            elif isinstance(group_identifier, str) and group_identifier.lstrip("-").isdigit():
                 entity_id = int(group_identifier)
             else:
                 entity_id = (
@@ -172,8 +190,12 @@ class GroupManager:
             ):
                 return entity
         except Exception as e:
+            if raise_read_errors:
+                raise read_error(e, "resolve") from None
             logger.error(f"Ошибка при разрешении группы {group_identifier}: {e}")
 
+        if raise_read_errors:
+            raise MessageReadError("unavailable", "peer_unresolved", "resolve")
         return None
 
     async def _resolve_group_entity(
@@ -253,6 +275,8 @@ class GroupManager:
         self,
         group_title: str,
         allow_users: bool = False,
+        *,
+        raise_read_errors: bool = False,
     ) -> Optional[Union[Channel, Chat, User]]:
         """
         Resolve a dialog by exact title (case-insensitive).
@@ -285,6 +309,8 @@ class GroupManager:
         try:
             return await _safe_api_call(iter_dialogs)
         except Exception as e:
+            if raise_read_errors:
+                raise read_error(e, "resolve") from None
             logger.debug(f"Не удалось резолвить группу по title '{group_title}': {e}")
             return None
 
@@ -604,10 +630,11 @@ class GroupManager:
             Список словарей с информацией о сообщениях
         """
         try:
-            entity = await self._resolve_read_entity(group_identifier, allow_users=True)
+            entity = await self._resolve_read_entity(
+                group_identifier, allow_users=True, raise_read_errors=True
+            )
             if not entity:
-                logger.error(f"Не удалось найти группу: {group_identifier}")
-                return []
+                raise MessageReadError("unavailable", "peer_unresolved", "resolve")
 
             # Функция для безопасного получения сообщений
             async def fetch_messages_safe():
@@ -629,8 +656,15 @@ class GroupManager:
                     entity,
                     **iter_kwargs,
                 ):
+                    if getattr(msg, "peer_id", None):
+                        from telethon.utils import get_peer_id
+
+                        if get_peer_id(msg.peer_id) != get_peer_id(entity):
+                            raise MessageReadError(
+                                "unavailable", "peer_mismatch", "history"
+                            )
                     # Пропускаем служебные сообщения
-                    if not msg.message and not msg.media:
+                    if not msg.message and not msg.media and not getattr(msg, "rich_message", None):
                         continue
 
                     messages.append(self._message_to_record(msg))
@@ -655,10 +689,10 @@ class GroupManager:
             return messages
 
         except Exception as e:
-            logger.error(
-                f"Ошибка при получении сообщений группы {group_identifier}: {e}"
-            )
-            return []
+            # Do not log the target or raw provider exception on this path.
+            failure = read_error(e, "history")
+            logger.warning("History read failed: %s", failure.outcome["reason"])
+            raise failure from None
 
     @staticmethod
     def _parse_cutoff_datetime(cutoff_iso: str) -> Optional[datetime]:
@@ -738,6 +772,15 @@ class GroupManager:
             "buttons": cls._message_buttons_to_records(msg),
         }
         record.update(cls._media_metadata(msg))
+        rich = getattr(msg, "rich_message", None)
+        if rich is not None:
+            from tganalytics.infra.rich_messages import projection, transport, digest
+            record["rich_message"] = transport(rich)
+            record["rich_sha256"] = digest(rich)
+            record["content_complete"] = not bool(getattr(rich, "part", False))
+            record.update(projection(rich))
+        elif record["media_type"] == "MessageMediaUnsupported":
+            record.update(content_complete=False, error_code="unsupported_message_format")
         return record
 
     async def get_messages_since(
@@ -745,11 +788,18 @@ class GroupManager:
         group_identifier: Union[str, int],
         cutoff_iso: str,
         limit: int = 0,
+        offset_id: int = 0,
     ) -> List[Dict[str, Any]]:
-        """Read messages from newest to oldest until cutoff date is crossed."""
+        """Read history back to cutoff, optionally starting strictly below offset_id."""
+        if type(offset_id) is not int or offset_id < 0:
+            raise ValueError("offset_id must be a nonnegative integer")
         try:
-            entity = await self._resolve_read_entity(group_identifier, allow_users=True)
+            entity = await self._resolve_read_entity(
+                group_identifier, allow_users=True, raise_read_errors=bool(offset_id)
+            )
             if not entity:
+                if offset_id:
+                    raise MessageReadError("unavailable", "peer_unresolved", "resolve")
                 logger.error(f"Не удалось найти группу: {group_identifier}")
                 return []
 
@@ -764,19 +814,28 @@ class GroupManager:
                 messages = []
                 count = 0
                 iter_limit = normalized_limit if normalized_limit > 0 else None
+                bounds = {"offset_id": offset_id} if offset_id else {}
                 async for msg in self.client.iter_messages(
-                    entity, limit=iter_limit, reverse=False
+                    entity, limit=iter_limit, reverse=False, **bounds
                 ):
+                    if offset_id and getattr(msg, "peer_id", None):
+                        from telethon.utils import get_peer_id
+
+                        if get_peer_id(msg.peer_id) != get_peer_id(entity):
+                            raise MessageReadError("unavailable", "peer_mismatch", "history")
                     msg_dt = msg.date
                     if msg_dt is not None:
                         msg_naive = msg_dt.replace(tzinfo=None)
                         if msg_naive < cutoff_dt:
                             break
 
-                    if not msg.message and not msg.media:
+                    if not msg.message and not msg.media and not getattr(msg, "rich_message", None):
                         continue
 
-                    messages.append(self._message_to_record(msg))
+                    record = self._message_to_record(msg)
+                    if offset_id:
+                        record["outgoing"] = getattr(msg, "out", None) is True
+                    messages.append(record)
                     count += 1
                     if count % 1000 == 0:
                         await smart_pause("participants", count)
@@ -790,6 +849,8 @@ class GroupManager:
             )
             return messages
         except Exception as e:
+            if offset_id:
+                raise read_error(e, "history") from None
             logger.error(
                 f"Ошибка при получении сообщений since для {group_identifier}: {e}"
             )
@@ -835,7 +896,7 @@ class GroupManager:
                         break
                     if to_dt and msg_dt and msg_dt > to_dt:
                         continue
-                    if not msg.message and not msg.media:
+                    if not msg.message and not msg.media and not getattr(msg, "rich_message", None):
                         continue
                     messages.append(self._message_to_record(msg))
                 return messages
@@ -929,7 +990,7 @@ class GroupManager:
                         break
                     if to_dt and msg_dt and msg_dt > to_dt:
                         continue
-                    if not msg.message and not msg.media:
+                    if not msg.message and not msg.media and not getattr(msg, "rich_message", None):
                         continue
                     messages.append(await self._message_to_record_with_dialog(msg))
                 return messages
@@ -1245,6 +1306,73 @@ class GroupManager:
             raise ValueError(f"Target '{user_identifier}' is not a Telegram user")
         return entity
 
+    async def migrate_basic_group(
+        self, group: str, expected_title: str, dry_run: bool = True
+    ) -> Dict[str, Any]:
+        """Upgrade one exact basic group; never change privacy or permissions."""
+        from telethon.tl.functions.messages import MigrateChatRequest
+        from telethon.tl.functions.channels import GetFullChannelRequest
+
+        entity = await self._resolve_group_entity_for_admin(group)
+        if not isinstance(entity, Chat):
+            raise ValueError("Target is not a basic group; no migration performed")
+        if str(-entity.id) != group:
+            raise ValueError("Exact negative basic-group ID required")
+        if entity.title != expected_title:
+            raise ValueError("Group title changed; refresh preview")
+        if getattr(entity, "migrated_to", None):
+            return {"success": False, "already_migrated": True,
+                    "new_group_id": -1000000000000 - entity.migrated_to.channel_id,
+                    "old_group_id": -entity.id, "dry_run": dry_run}
+        rights = await _safe_api_call(self.client.get_permissions, entity, "me")
+        if not (rights.is_creator or rights.is_admin):
+            raise ValueError("Current account is not a group administrator")
+        before = await _safe_api_call(self.client.get_participants, entity)
+        before_ids = {u.id for u in before}
+        result = {"action": "migrate_basic_group", "dry_run": dry_run,
+                  "old_group_id": -entity.id, "title": entity.title,
+                  "participants_before": len(before_ids), "irreversible": True}
+        if dry_run:
+            return dict(result, success=True)
+        updated = await _safe_api_call(
+            self.client, MigrateChatRequest(chat_id=entity.id),
+            operation_type="join", operation_target_id=entity.id,
+        )
+        # RPC completed: failed read-back must never imply safe automatic retry.
+        result.update(migration_submitted=True, success=False)
+        try:
+            old = next((c for c in updated.chats if isinstance(c, Chat)
+                        and c.id == entity.id and getattr(c, "migrated_to", None)), None)
+            if old is None:
+                raise ValueError("Migration mapping missing; manual reconciliation required")
+            new = next((c for c in updated.chats if isinstance(c, Channel)
+                        and c.id == old.migrated_to.channel_id), None)
+            if new is None:
+                raise ValueError("Mapped supergroup missing from result")
+            result["new_group_id"] = -1000000000000 - new.id
+            full = await _safe_api_call(self.client, GetFullChannelRequest(new))
+            verified = next(c for c in full.chats if isinstance(c, Channel) and c.id == new.id)
+            after = await _safe_api_call(self.client.get_participants, verified)
+            after_ids = {u.id for u in after}
+            private = not getattr(verified, "username", None) and not any(
+                getattr(u, "active", False) for u in (getattr(verified, "usernames", None) or [])
+            )
+            linked = getattr(full.full_chat, "migrated_from_chat_id", None) == entity.id
+            result.update(private_verified=private, mapping_verified=linked,
+                          participants_unchanged=before_ids == after_ids,
+                          participants_after=len(after_ids),
+                          title_verified=verified.title == expected_title,
+                          supergroup_verified=bool(verified.megagroup))
+            result["success"] = all(result[k] for k in (
+                "private_verified", "mapping_verified", "participants_unchanged",
+                "title_verified", "supergroup_verified"))
+            result["read_back_verified"] = result["success"]
+        except Exception as exc:
+            result["verification_error"] = str(exc)
+            result["read_back_verified"] = False
+        result["next_step"] = "Reconcile new target and republish pin; old message IDs stay historical."
+        return result
+
     async def create_private_group(
         self,
         title: str,
@@ -1259,8 +1387,8 @@ class GroupManager:
             raise ValueError("Group title is empty")
 
         group_kind = str(kind or "basic").strip().lower()
-        if group_kind not in {"basic", "supergroup"}:
-            raise ValueError("kind must be 'basic' or 'supergroup'")
+        if group_kind not in {"basic", "supergroup", "forum"}:
+            raise ValueError("kind must be 'basic', 'supergroup' or 'forum'")
 
         invitees = list(users or [])
         if group_kind == "basic" and not invitees:
@@ -1322,6 +1450,7 @@ class GroupManager:
                     about=str(about or ""),
                     megagroup=True,
                     broadcast=False,
+                    forum=group_kind == "forum",
                 ),
                 operation_type="join",
             )
@@ -1346,7 +1475,7 @@ class GroupManager:
         if group_entity is None:
             raise RuntimeError("Telegram did not return created group entity")
 
-        if group_kind == "supergroup":
+        if group_kind in {"supergroup", "forum"}:
             from telethon.tl.functions.channels import InviteToChannelRequest
 
             for user_identifier, user_entity in zip(invitees, user_entities):
@@ -1686,38 +1815,56 @@ class GroupManager:
             "remove_old_user": remove_result,
         }
 
+    async def _is_recent_conversation(self, entity) -> bool:
+        """Server-observed inbound within seven days; no caller-supplied bypass flag."""
+        if not isinstance(entity, User) or entity.bot or entity.is_self:
+            return False
+        messages = await _safe_api_call(self.client.get_messages, entity, limit=20)
+        now = datetime.now(timezone.utc)
+        for message in messages:
+            date = getattr(message, "date", None)
+            if (getattr(message, "out", None) is False
+                    and getattr(message, "sender_id", None) == entity.id
+                    and isinstance(date, datetime) and date.tzinfo is not None
+                    and 0 <= (now - date).total_seconds() <= 7 * 86400):
+                return True
+        return False
+
     async def send_message(
         self, group_identifier: Union[str, int], message_text: str
     ) -> bool:
-        """
-        Отправляет сообщение в группу с антиспам защитой
+        """Send a message through the existing guarded delivery path."""
+        return await self.send_message_receipt(group_identifier, message_text) is not None
 
-        Args:
-            group_identifier: ID группы, username или название
-            message_text: Текст сообщения для отправки
-
-        Returns:
-            True если сообщение отправлено успешно, False в случае ошибки
-        """
+    async def send_message_receipt(
+        self, group_identifier: Union[str, int], message_text: str, *, reply_to: int | None = None,
+    ) -> dict | None:
+        """Send a message and return Telegram's receipt when the RPC succeeds."""
         try:
             entity = await self._resolve_target_entity(group_identifier)
 
-            # Отправляем сообщение через safe_call с антиспам защитой
-            await _safe_api_call(
+            is_reply = await self._is_recent_conversation(entity)
+            # Preserve all transport controls; only the local budget differs.
+            send_options = {"reply_to": reply_to} if reply_to is not None else {}
+            sent = await _safe_api_call(
                 self.client.send_message,
                 entity,
                 message_text,
-                operation_type="group_msg",
+                operation_type="conversation_reply" if is_reply else "group_msg",
+                operation_target_id=entity.id if is_reply else None,
+                **send_options,
             )
 
             logger.info(f"Сообщение успешно отправлено в группу {group_identifier}")
-            return True
+            return _send_receipt(sent)
 
+        except LocalQuotaExceeded:
+            raise
         except Exception as e:
             logger.error(
                 f"Ошибка при отправке сообщения в группу {group_identifier}: {e}"
             )
-            return False
+            return None
 
     async def pin_message(
         self,
@@ -1751,23 +1898,44 @@ class GroupManager:
             return False
 
     async def send_file(
-        self, group_identifier: Union[str, int], file_path: str, caption: str = ""
+        self, group_identifier: Union[str, int], file_path: str, caption: str = "",
+        force_document: bool = False
     ) -> bool:
-        """Отправляет файл в группу/чат с антиспам защитой."""
+        """Send a file through the existing guarded delivery path."""
         try:
+            return await self.send_file_receipt(
+                group_identifier, file_path, caption=caption, force_document=force_document,
+            ) is not None
+        except LocalQuotaExceeded:
+            return False
+
+    async def send_file_receipt(
+        self, group_identifier: Union[str, int], file_path: str, caption: str = "",
+        force_document: bool = False, *, reply_to: int | None = None,
+    ) -> dict | None:
+        """Send one file and return Telegram's receipt when the RPC succeeds."""
+        try:
+            if type(force_document) is not bool:
+                return None
             entity = await self._resolve_target_entity(group_identifier)
-            await _safe_api_call(
+            send_options = {"force_document": True} if force_document else {}
+            if reply_to is not None:
+                send_options["reply_to"] = reply_to
+            sent = await _safe_api_call(
                 self.client.send_file,
                 entity,
                 file_path,
                 caption=caption,
                 operation_type="group_msg",
+                **send_options,
             )
             logger.info(f"Файл успешно отправлен в группу {group_identifier}")
-            return True
+            return _send_receipt(sent)
+        except LocalQuotaExceeded:
+            raise
         except Exception as e:
             logger.error(f"Ошибка при отправке файла в группу {group_identifier}: {e}")
-            return False
+            return None
 
     async def delete_messages(
         self,

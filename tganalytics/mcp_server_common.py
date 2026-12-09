@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import glob
 import os
 import subprocess
 import sys
 import time
-from typing import Any
+from contextlib import suppress
+from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
 
@@ -87,6 +90,31 @@ def _is_pid_alive(pid: Any) -> bool:
     return True
 
 
+@lru_cache(maxsize=1)
+def _linux_boot_clock() -> tuple[int, int]:
+    boot = next(line.split()[1] for line in Path('/proc/stat').read_text().splitlines()
+                if line.startswith('btime '))
+    return int(boot), int(os.sysconf('SC_CLK_TCK'))
+
+
+def _proc_field(pid: int, field: str) -> str:
+    """Read Linux process identity without forking while holding the registry lock.
+
+    Keep the existing ps lstart format so claims from running older consumers
+    remain comparable. A missing/unsupported procfs falls back to ps below.
+    """
+    if field == 'lstart=':
+        # comm may contain spaces and closing parentheses; fields after the last
+        # ')' start at field 3. starttime is field 22, in ticks since boot.
+        fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+        boot, hz = _linux_boot_clock()
+        return time.strftime('%a %b %e %H:%M:%S %Y',
+                             time.localtime(boot + int(fields[19]) / hz))
+    if field == 'command=':
+        return Path(f'/proc/{pid}/cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace').strip()
+    return ''
+
+
 def _ps_field(pid: Any, field: str) -> str:
     try:
         value = int(pid)
@@ -94,6 +122,13 @@ def _ps_field(pid: Any, field: str) -> str:
         return ""
     if value <= 0:
         return ""
+    if sys.platform.startswith('linux'):
+        try:
+            result = _proc_field(value, field)
+            if result:
+                return result
+        except (OSError, ValueError, IndexError, StopIteration):
+            pass
     try:
         proc = subprocess.run(
             ["ps", "-o", field, "-p", str(value)],
@@ -358,12 +393,14 @@ class MCPServerContext:
         sessions_dir: str | None = None,
         allow_session_switch: bool = True,
         server_profile: str = "read",
+        *, keep_connected: bool = False,
     ):
         self.sessions_dir = str(
             resolve_state_path(sessions_dir or os.environ.get("TG_SESSIONS_DIR", ""), "sessions")
         )
-        self.allow_session_switch = allow_session_switch
+        self.allow_session_switch = allow_session_switch and not keep_connected
         self.server_profile = server_profile
+        self._connection_lock = asyncio.Lock() if keep_connected else None
 
         self._client = None
         self._manager: GroupManager | None = None
@@ -534,6 +571,15 @@ class MCPServerContext:
 
     async def get_manager(self) -> GroupManager:
         """Lazy-init manager and connect on the first call."""
+        if self._connection_lock is None:
+            return await self._get_or_create_manager()
+        # HTTP tools and the push supervisor share the same initialization and reconnect.
+        async with self._connection_lock:
+            if self._manager is not None and not self._client.is_connected():
+                await self._client.connect()
+            return await self._get_or_create_manager()
+
+    async def _get_or_create_manager(self) -> GroupManager:
         if self._manager is None:
             await self.acquire_session()
             session_path = os.environ.get("TG_SESSION_PATH", "").strip()
@@ -545,7 +591,13 @@ class MCPServerContext:
                 session_name = os.environ.get("SESSION_NAME", "default")
                 client = get_client()
 
-            await self._connect_client(client, session_name)
+            try:
+                await self._connect_client(client, session_name)
+            except (Exception, asyncio.CancelledError):
+                if self._connection_lock is not None:
+                    with suppress(Exception):
+                        await client.disconnect()
+                raise
 
         return self._manager
 
@@ -558,6 +610,8 @@ class MCPServerContext:
 
     async def use_session(self, session_name: str) -> dict[str, Any]:
         if not self.allow_session_switch:
+            if self._connection_lock is not None:
+                return {"error": "Session switching is disabled while embedded events are enabled."}
             return {
                 "error": "Session switching is disabled. "
                 "Set TG_ALLOW_SESSION_SWITCH=1 to enable tg_use_session."
@@ -585,21 +639,26 @@ class MCPServerContext:
     async def auth_status(self) -> dict[str, Any]:
         """Return authorization status for current/default Telegram session."""
         session_path = os.environ.get("TG_SESSION_PATH", "").strip()
+        resolved_path = ""
+        session_name = os.environ.get("SESSION_NAME", "default")
+        client = self._client
+        is_transient = False
         if session_path:
             resolved_path = str(Path(session_path).expanduser().resolve())
-            self._set_current_session_path(resolved_path)
-            self._enforce_session_path_policy()
             session_name = Path(session_path).name.replace(".session", "")
-            client = self._client or get_client_for_session(session_path)
-            is_transient = self._client is None
-        else:
-            resolved_path = ""
-            session_name = os.environ.get("SESSION_NAME", "default")
-            client = self._client or get_client()
-            is_transient = self._client is None
+            if self._connection_lock is None:
+                self._set_current_session_path(resolved_path)
+                self._enforce_session_path_policy()
+        if self._connection_lock is None and client is None:
+            client = get_client_for_session(session_path) if session_path else get_client()
+            is_transient = True
 
         try:
-            await client.connect()
+            if self._connection_lock is not None:
+                await self.get_manager()
+                client = self._client
+            else:
+                await client.connect()
             authorized = await client.is_user_authorized()
             payload: dict[str, Any] = {
                 "authorized": bool(authorized),

@@ -1,6 +1,12 @@
 import os
 import sqlite3
 from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+from telethon.sessions import MemorySession
+from telethon.tl.functions import InvokeWithoutUpdatesRequest
+from telethon.tl.functions.updates import GetStateRequest
 
 os.environ.setdefault("TG_API_ID", "1")
 os.environ.setdefault("TG_API_HASH", "testhash")
@@ -144,6 +150,25 @@ def test_get_client_disables_updates_loop_by_default(monkeypatch, tmp_path):
     tele_client.get_client()
 
     assert captured["kwargs"]["receive_updates"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("receive_updates", [False, True])
+async def test_explicit_layer_wrapper_preserves_update_mode(monkeypatch, receive_updates):
+    monkeypatch.setenv("TG_EXPLICIT_CURRENT_LAYER", "1")
+    rpc = AsyncMock()
+    monkeypatch.setattr(tele_client.TelegramClient, "__call__", rpc)
+    client = tele_client.GuardedTelegramClient(
+        MemorySession(), 1, "fixture", receive_updates=receive_updates,
+    )
+    request = GetStateRequest()
+    await client(request)
+    init = rpc.await_args.args[0].query
+    if receive_updates:
+        assert init.query is request
+    else:
+        assert isinstance(init.query, InvokeWithoutUpdatesRequest)
+        assert init.query.query is request
 
 
 def test_describe_session_target_uses_runtime_copy_for_existing_session(

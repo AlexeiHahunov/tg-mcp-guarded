@@ -24,8 +24,8 @@ class _FakeManager:
             "group_id": 123456789 if not dry_run else None,
         }
 
-    async def send_message(self, group, message_text):
-        return True
+    async def send_message_receipt(self, group, message_text):
+        return {"ok": True, "message_id": 12, "date": None}
 
     async def pin_message(self, group, message_id, notify=False):
         return True
@@ -507,3 +507,31 @@ async def test_forward_messages_requires_allowlisted_source(monkeypatch, tmp_pat
 
     assert blocked["success"] is False
     assert "not in TG_ACTIONS_ALLOWED_GROUPS" in blocked["error"]
+
+
+def test_approval_store_hashes_codes_and_accepts_only_the_exact_unspent_code(monkeypatch, tmp_path):
+    path = tmp_path / 'approvals.json'
+    monkeypatch.setattr(actions, 'APPROVAL_FILE', path)
+    monkeypatch.setattr(actions, 'APPROVAL_TTL_SEC', 90)
+    monkeypatch.setattr(actions, 'APPROVAL_MIN_AGE_SEC', 30)
+    code = actions._issue_approval('exact_action', now_ts=100)['approval_code']
+    stored_key, = actions._load_approvals_state()
+    assert stored_key.startswith('sha256:') and code not in path.read_text()
+    assert not actions._consume_approval('exact_action', stored_key, now_ts=130)[0]
+    assert not actions._consume_approval('exact_action', code, now_ts=129)[0]
+    assert not actions._consume_approval('other_action', code, now_ts=130)[0]
+    assert actions._consume_approval('exact_action', code, now_ts=130) == (True, None)
+    assert not actions._consume_approval('exact_action', code, now_ts=130)[0]
+
+
+def test_existing_plaintext_approval_is_rewritten_when_state_is_next_used(monkeypatch, tmp_path):
+    path = tmp_path / 'approvals.json'
+    monkeypatch.setattr(actions, 'APPROVAL_FILE', path)
+    monkeypatch.setattr(actions, 'APPROVAL_MIN_AGE_SEC', 30)
+    legacy = 'temporary-fixture'
+    actions.update_json_dict(path, lambda state: state.update({
+        legacy: {'digest': 'exact_action', 'issued_at': 100, 'expires_at': 190},
+    }))
+    assert not actions._consume_approval('exact_action', legacy, now_ts=129)[0]
+    assert legacy not in path.read_text()
+    assert actions._consume_approval('exact_action', legacy, now_ts=130) == (True, None)

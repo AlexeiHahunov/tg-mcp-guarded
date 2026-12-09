@@ -43,6 +43,33 @@ Action MCP is fail-closed: if baseline is weakened, writes are auto-blocked unle
 | `TG_SESSION_LOCK_MODE` | `shared` | `exclusive` | strict one-process-per-session |
 | `TG_GLOBAL_RPS_MODE` | `shared` | `local` | isolated throttling per project |
 
+## Contextual reply budgets
+
+Text replies to a server-verified recent incoming human message use a separate local budget. See `ANTISPAM_SECURITY.md` for qualification, attempt accounting and review criteria.
+
+| Variable | Initial value | Meaning |
+|---|---|---|
+| `MAX_CONVERSATION_REPLIES_PER_DAY` | `100` | shared daily attempted replies; `0` blocks this class |
+| `MAX_CONVERSATION_REPLIES_PER_TARGET` | `20` | attempted replies to one resolved user per UTC day |
+| `CONVERSATION_REPLY_MIN_INTERVAL_SEC` | `10` | minimum interval for one user |
+
+These are owner-adjustable operational bounds, not Telegram limits. They never waive authorization, recipient verification, lane limits, FloodWait or circuit breakers. Never erase state or rotate accounts to get around a real Telegram restriction.
+
+for the owner's ongoing work conversations, set both
+`MAX_CONVERSATION_REPLIES_PER_DAY=unlimited` and
+`MAX_CONVERSATION_REPLIES_PER_TARGET=unlimited`. counters, the per-target pacing
+interval, idempotency and provider flood handling remain active. an unlimited
+ceiling is reported as `null`; `0` still denies this reply class, preserving
+existing restricted profiles. the default numeric ceilings stay unchanged for
+profiles that have not selected this operating policy.
+
+`MAX_GROUP_MSGS_PER_DAY=0` retains message accounting without a daily group-message
+cap. use this for an owner runtime whose operating policy removes that cap.
+positive values retain a local daily cap; negative values are invalid. this does
+not change conversation-reply budgets, action authorization, rate pacing or
+provider flood handling. an exhausted local counter does not revoke an accepted
+task or require the owner to repeat its authorization.
+
 ## Safe Change Procedure
 
 1. Change env values in Action MCP config.

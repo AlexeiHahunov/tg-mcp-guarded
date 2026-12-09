@@ -2,6 +2,9 @@
 
 [начать агенту: промпт, скиллы и примеры](docs/AGENT_START.md) · [установка на своём аккаунте](docs/HANDOFF.md)
 
+[персональные продажи gconf: scoped skill и обновления](team/gconf-personal-sales-telegram/SKILL.md)
+
+
 MCP server + Python library for Telegram API with built-in rate limiting, anti-spam protection, and session management.
 
 Dual-plane Telegram MCP: read-only analytics + guarded write actions with anti-spam and block-risk controls.
@@ -16,6 +19,7 @@ Dual-plane Telegram MCP: read-only analytics + guarded write actions with anti-s
 - **Circuit breaker** — auto cooldown after long FLOOD_WAIT events
 - **Session security** — chmod 700/600 hardening for session files
 - **Data exporters** — participants, messages, groups, dialogs
+- **Optional incoming events** — [read-only push receiver](docs/EVENT_RECEIVER.md), durable local inbox and bounded MCP wait; no model or Telegram polling while idle
 
 ## Positioning
 
