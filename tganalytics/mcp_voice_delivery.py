@@ -20,13 +20,13 @@ from tganalytics.domain.voice_protocol import (
     app_config_limits,
     append_caption,
     caption_hash,
-    chunk_text,
     has_collapsed_quote,
     is_owned,
     is_reply_to,
     length,
     positive_config_number,
     quote,
+    reply_chunks,
     reply_topic,
     text_hash,
 )
@@ -307,7 +307,7 @@ class VoiceDelivery:
     async def _replies(self, client, peer, source, key, transcript, row):
         previous_id = source.id
         for ordinal, text in enumerate(
-            chunk_text(transcript, row["message_limit"], row["message_unit"])
+            reply_chunks(transcript, row["message_limit"], row["message_unit"])
         ):
             intent = self.journal.chunk(key, ordinal)
             if intent and intent["text_hash"] != text_hash(text):
@@ -436,7 +436,7 @@ class VoiceDelivery:
             and is_reply_to(message, key.chat_id, key.source_message_id)
             and (message.media is None or isinstance(message.media, tl.MessageMediaEmpty))
             and has_collapsed_quote(message, full=True)
-            and message.message in (text, text.strip())
+            and message.message == text
         )
 
     async def _probe(self, key, payload):

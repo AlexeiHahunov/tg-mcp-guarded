@@ -24,7 +24,7 @@ from mcp_voice_delivery import VoiceDelivery, VoiceDeliverySocket
 from tganalytics.dispatcher import TelegramScope
 from tganalytics.dispatcher.daemon import Dispatcher
 from tganalytics.dispatcher.registry import Registry
-from tganalytics.domain.voice_protocol import chunk_text, quote, utf16_len
+from tganalytics.domain.voice_protocol import WORD_JOINER, chunk_text, quote, reply_chunks, utf16_len
 from tganalytics.infra import voice_telegram
 from tganalytics.infra.event_socket import EventSocket
 from tganalytics.infra.event_spool import EventSpool
@@ -292,15 +292,16 @@ class FakeTelegram:
                     reply_to_msg_id=request.reply_to.reply_to_msg_id,
                 )
             )
+            stored_text = request.message.strip()
             self.messages[(peer, mid)] = tl.Message(
                 id=mid,
                 peer_id=utils.resolve_id(peer)[1](utils.resolve_id(peer)[0]),
                 date=now(),
-                message=request.message,
+                message=stored_text,
                 out=True,
                 from_id=tl.PeerUser(OWNER),
                 reply_to=reply,
-                entities=request.entities,
+                entities=request.entities if request.message == stored_text else [],
                 silent=request.silent,
             )
             if self.members_after_send is not None:
@@ -425,7 +426,12 @@ async def test_saved_long_replies_are_silent_complete_and_keep_caption(telegram,
     assert note.message == "исходная подпись"
     assert not telegram.edits
     assert len(telegram.sends) > 1
-    assert "".join(request.message for request in telegram.sends) == text
+    assert any(request.message.endswith(WORD_JOINER) for request in telegram.sends)
+    reassembled = "".join(
+        request.message.removeprefix(WORD_JOINER).removesuffix(WORD_JOINER)
+        for request in telegram.sends
+    )
+    assert reassembled == text
     assert len({request.random_id for request in telegram.sends}) == len(telegram.sends)
     for request in telegram.sends:
         assert request.silent and request.no_webpage and not request.clear_draft
@@ -476,7 +482,10 @@ async def test_measured_caption_override_falls_back_on_server_rejection(telegram
     delivery.caption_override = 4096
     result = await delivery.execute(payload())
     assert result == {"success": True, "mode": "reply"}
-    assert "".join(part.message for part in telegram.sends) == TRANSCRIPT
+    assert "".join(
+        part.message.removeprefix(WORD_JOINER).removesuffix(WORD_JOINER)
+        for part in telegram.sends
+    ) == TRANSCRIPT
     assert telegram.messages[(OWNER, MID)].message == "оригинал"
 
 
@@ -570,6 +579,12 @@ def test_chunks_are_exact_at_unicode_boundaries():
         parts = chunk_text(text, 4096, unit)
         assert "".join(parts) == text
         assert max(map(measure, parts)) <= 4096
+        replies = reply_chunks(text, 4096, unit)
+        assert all(part == part.strip() for part in replies)
+        assert max(map(measure, replies)) <= 4096
+        assert "".join(
+            part.removeprefix(WORD_JOINER).removesuffix(WORD_JOINER) for part in replies
+        ) == text
     assert quote("😀", "перед 😀\n\n").offset == 10
 
 

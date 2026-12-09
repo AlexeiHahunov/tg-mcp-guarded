@@ -11,6 +11,7 @@ from telethon import utils
 from tganalytics.infra.voice_ipc import MAX_AUDIO_BYTES, MAX_CHUNK_UNITS, VoiceRejected
 
 LENGTH_UNITS = {"codepoints", "utf16", "utf8"}
+WORD_JOINER = "\u2060"
 
 
 def voice_document(message):
@@ -98,6 +99,21 @@ def chunk_text(text, limit, unit):
         parts.append(part)
         start = end
     return parts
+
+
+def reply_chunks(text, limit, unit):
+    if length(text, unit) <= limit and text == text.strip():
+        return [text]
+
+    # Telegram trims spaces at the edges of a reply and may discard the
+    # quote entity with them. Preserve the separator inside the quote.
+    parts = chunk_text(text, limit - 2 * length(WORD_JOINER, unit), unit)
+    return [
+        (WORD_JOINER if part[0].isspace() else "")
+        + part
+        + (WORD_JOINER if part[-1].isspace() else "")
+        for part in parts
+    ]
 
 
 def has_collapsed_quote(message, *, full=False):
