@@ -36,6 +36,15 @@ def owner_reaction(date):
     return types.MessagePeerReaction(types.PeerUser(ACCOUNT), date, CREATURE, my=False)
 
 
+def dm_edit(reactions, edit_date, *, outgoing=True, edit_hide=True):
+    message = types.Message(
+        id=15, peer_id=OTHER, from_id=types.PeerUser(ACCOUNT) if outgoing else OTHER,
+        date=edit_date - timedelta(days=1), out=outgoing, message="synthetic DM",
+        reactions=reactions, edit_date=edit_date, edit_hide=edit_hide,
+    )
+    return types.UpdateEditMessage(message, pts=42, pts_count=1)
+
+
 def channel_message(message_id, **kwargs):
     fields = dict(peer_id=CHANNEL, out=True, date=now(), message="synthetic reply",
                   reply_to=types.MessageReplyHeader(reply_to_msg_id=7))
@@ -225,6 +234,92 @@ async def test_owner_timestamp_from_update_can_complete_exact_read(fixture):
         await client.deliver(types.UpdateMessageReactions(OTHER, 15, raw))
         event, = (await read_event_socket(str(path)))["events"]
         assert event["reactor_id"] == ACCOUNT and event["reaction_date"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outgoing", [False, True])
+async def test_dm_edit_push_uses_complete_message(fixture, outgoing, caplog):
+    hub, client, path = fixture
+    async with hub.run():
+        await wait_until(lambda: hub.socket.ready)
+        stamp = hub._started_at
+        edit = dm_edit(reaction(recent=[owner_reaction(stamp)]), stamp, outgoing=outgoing)
+        with caplog.at_level("INFO", logger=module.__name__):
+            await client.deliver(edit)
+        event, = (await read_event_socket(str(path)))["events"]
+        assert event["kind"] == "owner_reaction" and event["outgoing"] is outgoing
+        assert event["reactor_id"] == ACCOUNT and event["chat_id"] == OTHER.user_id
+        assert event["message_id"] == 15 and event["emoji"] == "👾"
+        assert event["reaction_date"] == stamp.isoformat()
+        assert event["message_date"] == edit.message.date.isoformat()
+        assert event["message_text"] == edit.message.message
+        assert not client.exact_reads
+        assert "UpdateEditMessage" in caplog.text and "recorded" in caplog.text
+        assert edit.message.message not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("minimized", [False, True], ids=["no-recent-reactions", "minimized"])
+async def test_dm_edit_with_incomplete_reactions_reads_exact_message(fixture, minimized):
+    hub, client, path = fixture
+    async with hub.run():
+        await wait_until(lambda: hub.socket.ready)
+        stamp = hub._started_at
+        own = owner_reaction(stamp)
+        snapshot = reaction(chosen=None, min=True, recent=[own]) if minimized else reaction()
+        edit = dm_edit(snapshot, stamp, outgoing=False)
+        # A minimized update may include a date but still omit the selected emoji.
+        full = dm_edit(reaction(recent=[own]), stamp, outgoing=False).message
+        client.dialogs[15] = full
+        await client.deliver(edit)
+        event, = (await read_event_socket(str(path)))["events"]
+        assert event["reaction_date"] == stamp.isoformat() and not event["outgoing"]
+        assert client.exact_reads == [(OTHER, 15)]
+
+
+@pytest.mark.asyncio
+async def test_dm_text_edit_does_not_replay_stale_or_recorded_reaction(fixture):
+    hub, client, path = fixture
+    async with hub.run():
+        await wait_until(lambda: hub.socket.ready)
+        stamp = hub._started_at
+        stale = reaction(recent=[owner_reaction(stamp - timedelta(seconds=1))])
+        await client.deliver(dm_edit(stale, stamp, edit_hide=False))
+        assert not (await read_event_socket(str(path)))["events"]
+
+        own = owner_reaction(stamp)
+        await client.deliver(dm_edit(reaction(recent=[own]), stamp))
+        original = await read_event_socket(str(path))
+        assert len(original["events"]) == 1
+
+        edited = dm_edit(reaction(recent=[own], count=2), stamp + timedelta(seconds=1),
+                         edit_hide=False)
+        edited.message.message = "updated body"
+        await client.deliver(edited)
+        assert not (await read_event_socket(str(path), original["next_cursor"]))["events"]
+        assert not client.exact_reads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit_first", [False, True])
+async def test_dm_edit_and_reaction_updates_share_revision(fixture, edit_first):
+    hub, client, path = fixture
+    async with hub.run():
+        await wait_until(lambda: hub.socket.ready)
+        stamp = hub._started_at
+        full = reaction(recent=[owner_reaction(stamp)])
+        edit = dm_edit(full, stamp)
+        client.dialogs[15] = edit.message
+        raw = types.UpdateMessageReactions(OTHER, 15, reaction())
+        first, second = (edit, raw) if edit_first else (raw, edit)
+        await client.deliver(first)
+        result = await read_event_socket(str(path))
+        assert len(result["events"]) == 1
+        await client.deliver(second)
+        assert not (await read_event_socket(str(path), result["next_cursor"]))["events"]
+        assert hub.spool.db.execute("SELECT reaction_date FROM reaction_revisions").fetchall() == [
+            (stamp.isoformat(),),
+        ]
 
 
 @pytest.mark.asyncio

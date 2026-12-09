@@ -136,7 +136,9 @@ class ReadEventHub:
             if me is None or me.id != self.account_id:
                 raise ValueError("event session account mismatch")
             self._client = client
-            client.add_event_handler(self._on_reaction, events.Raw(types.UpdateMessageReactions))
+            client.add_event_handler(
+                self._on_reaction, events.Raw((types.UpdateMessageReactions, types.UpdateEditMessage)),
+            )
             client.add_event_handler(self._on_channel_message, events.NewMessage())
 
         for peer in sorted(self.watch_chats):
@@ -217,40 +219,66 @@ class ReadEventHub:
             })
 
     async def _on_reaction(self, update):
-        peer, reactions = update.peer, update.reactions
+        if isinstance(update, types.UpdateEditMessage):
+            message = update.message
+            if not isinstance(message, types.Message):
+                return
+            peer, message_id, reactions = message.peer_id, message.id, message.reactions
+        else:
+            message = None
+            peer, message_id, reactions = update.peer, update.msg_id, update.reactions
         if not isinstance(peer, types.PeerUser) or peer.user_id == self.account_id:
             return
-        if not any(item.reaction == OWNER_REACTION for item in reactions.results):
+        if reactions is None or not any(
+            item.reaction == OWNER_REACTION for item in reactions.results
+        ):
             return
+
+        source = type(update).__name__
+        context = f"source={source} chat_id={peer.user_id} message_id={message_id}"
         selected = extract_own_reactions(reactions)
         if selected is not None and OWNER_REACTION not in selected:
+            logger.info("Telegram DM 👾 ignored (%s reason=not_selected)", context)
             return
         try:
-            async with self._reaction_reads:
-                message = await safe_call(
-                    self._client.get_messages, peer, ids=update.msg_id, operation_type="api",
-                )
-                await self._record_reaction(peer, update.msg_id, reactions, message)
+            update_date = own_reaction_date(reactions, self.account_id, OWNER_REACTION)
+            needs_read = message is None or selected is None or update_date is None
+            logger.info("Telegram DM 👾 received (%s exact_read=%s)", context, needs_read)
+            if needs_read:
+                async with self._reaction_reads:
+                    message = await safe_call(
+                        self._client.get_messages, peer, ids=message_id, operation_type="api",
+                    )
+            await self._record_reaction(peer, message_id, update_date, message, context)
         except Exception as exc:
-            logger.warning("Telegram reaction could not be verified (%s)", type(exc).__name__)
+            logger.warning("Telegram DM 👾 verification failed (%s error=%s)",
+                           context, type(exc).__name__)
 
-    async def _record_reaction(self, peer, message_id: int, update_reactions, message):
-        if message is None or message.id != message_id or message.peer_id != peer:
+    async def _record_reaction(self, peer, message_id: int, update_date, message, context: str):
+        if (not isinstance(message, types.Message) or message.id != message_id
+                or message.peer_id != peer):
+            logger.info("Telegram DM 👾 ignored (%s reason=message_unverified)", context)
             return
-        full = getattr(message, "reactions", None)
+        full = message.reactions
         if OWNER_REACTION not in (extract_own_reactions(full) or ()):
+            logger.info("Telegram DM 👾 ignored (%s reason=selection_unverified)", context)
             return
-        date = own_reaction_date(full, self.account_id, OWNER_REACTION)
+        date = own_reaction_date(full, self.account_id, OWNER_REACTION) or update_date
+        # A text edit can carry the owner's previous reaction. Use the reaction's own date.
         if date is None:
-            date = own_reaction_date(update_reactions, self.account_id, OWNER_REACTION)
-        # A selected emoji in aggregate state can predate the current update.
-        # Require the owner's timestamp to distinguish it from a peer's change.
-        if date is None or date < self._started_at:
+            logger.info("Telegram DM 👾 ignored (%s reason=owner_date_missing)", context)
             return
-        await self.socket.append({
+        if date < self._started_at:
+            logger.info("Telegram DM 👾 ignored (%s reason=before_start)", context)
+            return
+        inserted = await self.socket.append({
             "kind": "owner_reaction", "chat_id": peer.user_id, "message_id": message_id,
             "reactor_id": self.account_id, "emoji": OWNER_REACTION_EMOJI,
             "outgoing": bool(message.out), "message_date": message.date.isoformat(),
             "reaction_date": date.astimezone(timezone.utc).isoformat(),
-            "message_text": (getattr(message, "message", None) or "")[:4096],
+            "message_text": (message.message or "")[:4096],
         })
+        if inserted:
+            logger.info("Telegram DM 👾 recorded (%s)", context)
+        else:
+            logger.info("Telegram DM 👾 ignored (%s reason=duplicate_revision)", context)
