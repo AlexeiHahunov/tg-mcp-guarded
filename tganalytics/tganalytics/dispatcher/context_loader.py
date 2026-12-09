@@ -10,6 +10,7 @@ from .mcp_client import call, exact_message
 from .publisher import channel_parent, publication_reference
 
 AMSTERDAM = ZoneInfo("Europe/Amsterdam")
+QUEUE_SUMMARY_TASK_KEY = "ai-hahunov-queue-summary"
 
 
 def utc_time(value: str) -> datetime:
@@ -121,6 +122,21 @@ async def reaction_context(read, event, owner_id):
     return {"peer": peer, "marked": marked, "history": [item[2] for item in loaded]}
 
 
+def _with_summary_context(registry, material):
+    # Acknowledgements are registered materials too. Keep their reply target
+    # while resolving numbered decisions against the original summary snapshot.
+    ancestor = material
+    while ancestor["task_key"] == QUEUE_SUMMARY_TASK_KEY:
+        if context_file := ancestor.get("context_file"):
+            return dict(material, context_file=context_file)
+        parent_id = ancestor["parent_material_id"]
+        parent = registry.material(parent_id) if parent_id else None
+        if parent is None or parent["revision"] >= ancestor["revision"]:
+            break
+        ancestor = parent
+    return material
+
+
 async def replied_material(registry, read, event):
     # A reply can point at an attachment or at a previous reply in the chain.
     channel_id = registry.scope.channel_id
@@ -129,7 +145,7 @@ async def replied_material(registry, read, event):
     while 0 < message < child:
         material = registry.material_for_message(channel_id, message)
         if material:
-            return material
+            return _with_summary_context(registry, material)
         exact = await exact_message(read, channel_id, message)
         if exact is None:
             break
@@ -147,7 +163,7 @@ async def replied_material(registry, read, event):
         ):
             material = registry.material_for_message(channel_id, message)
             if material:
-                return material
+                return _with_summary_context(registry, material)
             raise DispatchError("replied_material_still_publishing")
         child, message = message, parent
     return None

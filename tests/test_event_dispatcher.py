@@ -18,9 +18,10 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from tganalytics.dispatcher import TelegramScope
+from tganalytics.dispatcher import DispatchError, TelegramScope
 from tganalytics.dispatcher.daemon import event_revision
 from tganalytics.dispatcher.registry import Registry
+from tganalytics.dispatcher.voice_reply import VoiceReplies
 from tganalytics.infra.event_socket import EventSocket
 from tganalytics.infra.event_spool import EventSpool
 
@@ -31,6 +32,7 @@ SCOPE = TelegramScope(OWNER_ID, CHANNEL)
 CHANNEL_PEER = {"_": "PeerChannel", "channel_id": -CHANNEL - 1_000_000_000_000}
 CHAT = 123456
 PROJECT = "proj_dispatcher_test"
+SUMMARY_TASK = "ai-hahunov-queue-summary"
 NOW = datetime(2026, 12, 8, 11, 0, tzinfo=timezone.utc)
 
 FAKE_BB = r"""
@@ -85,6 +87,8 @@ class TestTelegram:
         self.action_previews = {}
         self.sent = []
         self.downloads = []
+        self.download_paths = []
+        self.deleted = []
         self.history_queries = []
         self.pause_send = False
         self.send_effect = asyncio.Event()
@@ -93,8 +97,11 @@ class TestTelegram:
         self.bad_download = False
         self.allowed = [str(CHANNEL)]
         self.action_owner = OWNER_ID
+        self.max_message_len = 3900
 
-    async def channel_post(self, text, *, reply_to=0, contents=None, outgoing=True):
+    async def channel_post(
+        self, text, *, reply_to=0, contents=None, outgoing=True, mime_type=None
+    ):
         self.latest += 1
         identifier = self.latest
         raw = {
@@ -105,7 +112,7 @@ class TestTelegram:
             "message": text,
             "date": NOW.isoformat(),
             "reply_to": {"reply_to_msg_id": reply_to} if reply_to else None,
-            "media": {"document": {"size": len(contents)}}
+            "media": {"document": {"size": len(contents), "mime_type": mime_type}}
             if contents is not None
             else None,
         }
@@ -154,10 +161,17 @@ class TestTelegram:
                 enforce_action_process=True,
                 direct_telethon_write_guard=True,
                 allowed_targets=self.allowed,
+                max_message_len=self.max_message_len,
                 unsafe_override=False,
             )
         assert args["group"] == str(CHANNEL)
-        assert tool in ("tg_send_file", "tg_send_message")
+        assert tool in ("tg_send_file", "tg_send_message", "tg_delete_messages")
+        if tool == "tg_send_message":
+            assert len(args["message_text"]) <= self.max_message_len
+        deletion = {}
+        if tool == "tg_delete_messages":
+            assert args["revoke"] is True
+            deletion = dict(target=args["group"], message_ids=args["message_ids"], revoke=True)
         if args.get("dry_run"):
             approval = str(len(self.action_previews))
             self.action_previews[approval] = (
@@ -173,6 +187,7 @@ class TestTelegram:
                 approval_min_age_sec=0,
                 approval_execute_after_ts=now,
                 approval_expires_at_ts=now + 30,
+                **deletion,
             )
         assert args["confirm"] and args["confirmation_text"] == "fixture-only"
         assert not args.get("force_resend")
@@ -180,6 +195,13 @@ class TestTelegram:
         assert tool_name == tool and all(
             args[key] == value for key, value in preview.items()
         )
+        if deletion:
+            ids = args["message_ids"]
+            assert args["dry_run"] is False and 1 <= len(ids) <= 100
+            for mid in ids:
+                del self.posts[mid]
+            self.deleted.append(ids)
+            return dict(success=True, dry_run=False, **deletion)
         data = Path(args["file_path"]).read_bytes() if tool == "tg_send_file" else None
         if data is not None:
             assert args["force_document"] is True
@@ -263,14 +285,21 @@ class TestTelegram:
                             ),
                         }
                     )
-            return {"messages": rows[: args["limit"]]}
+            rows = rows[: args["limit"]]
+            return {
+                "count": len(rows),
+                "messages": rows,
+                "read_outcome": {"source_read": True},
+            }
         message = args["message_id"]
         if tool == "tg_download_media":
             assert chat == CHANNEL
             _, contents = self.posts[message]
             target = Path(args["output_dir"]) / "downloaded"
+            assert target.parent.stat().st_mode & 0o077 == 0
             target.write_bytes(b"X" * len(contents) if self.bad_download else contents)
             self.downloads.append(message)
+            self.download_paths.append(target)
             return {"success": True, "path": str(target)}
         assert tool == "tg_get_full_message"
         if chat == CHAT:
@@ -296,7 +325,7 @@ class TestTelegram:
 
 
 @asynccontextmanager
-async def tool_server(handler):
+async def tool_server(handler, *, extra_routes=()):
     async def rpc(request):
         body = await request.json()
         method = body["method"]
@@ -322,6 +351,7 @@ async def tool_server(handler):
                         "tg_get_messages",
                         "tg_get_messages_since",
                         "tg_download_media",
+                        "tg_delete_messages",
                     )
                 ]
             }
@@ -332,7 +362,7 @@ async def tool_server(handler):
             result = {"structuredContent": payload, "content": []}
         return JSONResponse({"jsonrpc": "2.0", "id": body["id"], "result": result})
 
-    app = Starlette(routes=[Route("/mcp", rpc, methods=["POST"])])
+    app = Starlette(routes=[Route("/mcp", rpc, methods=["POST"]), *extra_routes])
     listener = socket.create_server(("127.0.0.1", 0))
     url = "http://127.0.0.1:{}/mcp".format(listener.getsockname()[1])
     server = uvicorn.Server(
@@ -409,15 +439,24 @@ class Stand:
         return process
 
     async def publish(self, *args):
-        process = await asyncio.create_subprocess_exec(
-            sys.executable,
-            str(ROOT / "scripts/publish_material.py"),
+        return await self.run_cli(
+            "publish_material.py",
             "--workspace",
             str(self.workspace),
             "--source-thread",
             "thr_original",
             "--state-dir",
             str(self.state),
+            *args,
+        )
+
+    async def cleanup(self, *args):
+        return await self.run_cli("cleanup_channel.py", "--channel", str(CHANNEL), *args)
+
+    async def run_cli(self, script, *args):
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            str(ROOT / "scripts" / script),
             "--read-url",
             self.read,
             "--actions-url",
@@ -437,7 +476,7 @@ class Stand:
 
 
 @asynccontextmanager
-async def stand(tmp_path, *, max_events=100):
+async def stand(tmp_path, *, max_events=100, asr=None):
     state_path = tmp_path / "state"
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="tg-") as directory, Registry(
         state_path, SCOPE
@@ -456,9 +495,23 @@ async def stand(tmp_path, *, max_events=100):
         await pushed.set_ready(True)
         server = await pushed.start(path)
         tg = TestTelegram(pushed)
+        routes = []
+        if asr is not None:
+            routes = [
+                Route("/health", asr),
+                Route("/v1/audio/transcriptions", asr, methods=["POST"]),
+            ]
         try:
-            async with tool_server(tg.read) as read, tool_server(tg.actions) as actions:
-                yield Stand(tmp_path, state_path, path, read, actions, tg, registry)
+            async with (
+                tool_server(tg.read, extra_routes=routes) as read,
+                tool_server(tg.actions) as actions,
+            ):
+                fixture = Stand(tmp_path, state_path, path, read, actions, tg, registry)
+                if asr is not None:
+                    fixture.env["TG_LOCAL_ASR_URL"] = (
+                        read.removesuffix("/mcp") + "/v1/audio/transcriptions"
+                    )
+                yield fixture
         finally:
             tg.resume_send.set()
             await pushed.set_ready(False)
@@ -758,3 +811,173 @@ async def test_wrong_owner_and_missing_allowlist_fail_before_preview(tmp_path):
             and failure["error"] == "materials_channel_missing_from_actions_allowlist"
         )
         assert test.tg.sent == [] and test.tg.action_previews == {}
+
+
+@pytest.mark.asyncio
+async def test_long_text_has_a_private_local_context_and_caption_keeps_its_limit(tmp_path):
+    snapshot = tmp_path / "snapshot.json"
+    snapshot.write_text('{"private": "fixture"}')
+    file = tmp_path / "artifact.pdf"
+    file.write_bytes(b"fixture")
+    summary = "д" * 2500
+    async with stand(tmp_path) as test:
+        args = (
+            "--title", "Сводка", "--kind", "brief", "--task-key", SUMMARY_TASK,
+            "--context-file", str(snapshot), "--publish-key", "summary-1",
+        )
+        test.tg.max_message_len = 2000
+        rc, result = await test.publish(*args, "--summary", summary)
+        assert rc == 1 and result["error"] == "actions_message_limit_below_material_length"
+        assert test.tg.action_previews == {}
+
+        test.tg.max_message_len = 3900
+        rc, result = await test.publish(*args, "--summary", summary)
+        assert rc == 0, result
+        mid = result["root_message_id"]
+        row = test.registry.material_for_message(CHANNEL, mid)
+        assert row["context_file"] == str(snapshot)
+        assert row["artifact_paths"] == [] and test.tg.downloads == []
+        raw, contents = test.tg.posts[mid]
+        assert contents is None and summary in raw["message"]
+        assert str(snapshot) not in raw["message"]
+        assert "fixture" not in raw["message"]
+        rc, result = await test.publish(*args, "--summary", summary)
+        assert rc == 0 and result["already_published"] is True
+        assert test.tg.sent == [mid]
+
+        invalid = (
+            (("--summary", "🌿" * 1950), "material_text_too_long"),
+            (("--file", str(file), "--summary", "🌿" * 475), "material_caption_too_long"),
+            (("--context-file", str(tmp_path)), "material_context_requires_regular_file"),
+            (("--context-file", "snapshot.json"), "material_context_requires_absolute_path"),
+        )
+        for options, error in invalid:
+            rc, result = await test.publish(
+                "--title", "Сводка", "--kind", "brief", "--dry-run", *options
+            )
+            assert rc == 1 and result["error"] == error
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://192.0.2.1:18178/v1/audio/transcriptions",
+        "http://localhost:18178/v1/audio/transcriptions",
+        "http://127.0.0.1:18178/v1/audio/transcriptions?other=1",
+    ],
+)
+def test_voice_reply_restricts_asr_to_explicit_ipv4_loopback(url):
+    with pytest.raises(DispatchError, match="expected_loopback_asr_url"):
+        VoiceReplies(url)
+
+
+@pytest.mark.asyncio
+async def test_summary_replies_use_sol_and_asr_retry_preserves_original_event(tmp_path):
+    snapshot = tmp_path / "snapshot.json"
+    snapshot.write_text('{"#1": "fixture"}')
+    audio = b"fixture owner voice"
+    transcription = "утверждаю первый эпик"
+    asr_available = False
+
+    async def asr(request):
+        if request.method == "GET":
+            return JSONResponse({"status": "ok"})
+        data = await request.body()
+        assert request.url.path == "/v1/audio/transcriptions"
+        assert b'name="language"\r\n\r\nru' in data
+        assert b'name="response_format"\r\n\r\njson' in data
+        assert audio in data
+        if not asr_available:
+            return Response(status_code=503)
+        return JSONResponse({"text": transcription})
+
+    async with stand(tmp_path, asr=asr) as test:
+        daemon = await test.start_dispatcher()
+        try:
+            await eventually(lambda: test.registry.cursor()[0])
+            rc, summary = await test.publish(
+                "--title", "Сводка", "--kind", "brief", "--task-key", SUMMARY_TASK,
+                "--context-file", str(snapshot),
+            )
+            assert rc == 0, summary
+            root = summary["root_message_id"]
+            voice = await test.tg.channel_post(
+                "", reply_to=root, contents=audio, mime_type="audio/ogg"
+            )
+            deferred = await eventually(
+                lambda: next(
+                    (row for row in test.records()
+                     if row["message_id"] == voice and row["status"] == "pending"
+                     and row["attempts"] > 0),
+                    None,
+                )
+            )
+            assert json.loads(deferred["payload_json"])["has_media"] is True
+            assert test.bb_calls() == []
+            assert test.tg.downloads == [voice] and not test.tg.download_paths[0].exists()
+
+            typed = await test.tg.channel_post("второй оставь разовым", reply_to=root)
+            await eventually(test.bb_calls)
+            typed_job, = test.bb_calls()
+            text = json.loads(typed_job["prompt"].split("Данные Telegram и реестра (JSON)\n")[1])
+            assert text["owner_reply_message_id"] == typed
+            assert text["owner_reply_source"] == "text"
+            assert text["owner_reply_transcript"] is None
+
+            asr_available = True
+            await eventually(lambda: len(test.bb_calls()) == 2)
+            voice_job = test.bb_calls()[1]
+            assert all(
+                job["method"] == "spawn" and "gpt-6.2-sol" in job["args"]
+                for job in (typed_job, voice_job)
+            )
+            prompt = voice_job["prompt"]
+            data = json.loads(prompt.split("Данные Telegram и реестра (JSON)\n")[1])
+            assert data["owner_reply"] == data["owner_reply_transcript"] == transcription
+            assert data["owner_reply_source"] == "voice"
+            assert data["material"]["context_file"] == str(snapshot)
+            assert "owner_reply_cli.py" in prompt and f"--reply-to {voice}" in prompt
+            assert f"--parent-material-id {summary['material_id']}" in prompt
+            assert f"--task-key {SUMMARY_TASK}" in prompt
+            assert len(test.tg.downloads) >= 2 and set(test.tg.downloads) == {voice}
+            assert not list(test.state.glob("voice-reply-*"))
+
+            rc, acknowledgement = await test.publish(
+                "--title", "Сводка", "--kind", "brief", "--task-key", SUMMARY_TASK,
+                "--summary", "утвердил первый эпик", "--reply-to", str(voice),
+                "--parent-material-id", summary["material_id"],
+                "--publish-key", f"tg-reply-{voice}",
+            )
+            assert rc == 0, acknowledgement
+            await test.tg.channel_post("уточни срок", reply_to=acknowledgement["root_message_id"])
+            await eventually(lambda: len(test.bb_calls()) == 3)
+            prompt = test.bb_calls()[-1]["prompt"]
+            assert str(snapshot) in prompt and acknowledgement["material_id"] in prompt
+        finally:
+            await stop_process(daemon)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_previews_exact_ids_and_preserves_every_kept_post(tmp_path):
+    async with stand(tmp_path) as test:
+        ids = [await test.tg.channel_post("fixture") for _ in range(209)]
+        keep = {ids[0], ids[100], ids[-1]}
+        args = "--keep-ids", ",".join(map(str, sorted(keep)))
+        rc, preview = await test.cleanup(*args, "--dry-run")
+        assert rc == 0 and preview["delete_count"] == 206
+        assert preview["delete_ranges"] == ["102-200", "202-308"]
+        assert test.tg.action_previews == {} and test.tg.deleted == []
+        assert set(test.tg.posts) == set(ids)
+
+        rc, result = await test.cleanup("--keep-ids", f"{ids[0]},900", "--apply")
+        assert rc == 1 and result["error"] == "channel_cleanup_keep_ids_missing:900"
+        assert test.tg.action_previews == {} and test.tg.deleted == []
+
+        rc, result = await test.cleanup(*args, "--apply")
+        assert rc == 0 and result["readback_verified"] is True
+        assert set(test.tg.posts) == keep
+        assert [len(chunk) for chunk in test.tg.deleted] == [100, 100, 6]
+        assert [mid for chunk in test.tg.deleted for mid in chunk] == sorted(set(ids) - keep)
+        rc, result = await test.cleanup(*args, "--apply")
+        assert rc == 0 and result["delete_count"] == 0
+        assert len(test.tg.deleted) == 3

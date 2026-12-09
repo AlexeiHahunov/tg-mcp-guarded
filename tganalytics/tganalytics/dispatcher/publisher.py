@@ -21,6 +21,7 @@ from .registry import Registry, json_data
 
 KINDS = ("presentation", "brief", "proposal", "pdf", "report", "other")
 MAX_FILE_BYTES = 20 * 1024 * 1024
+MAX_TEXT_UNITS = 3900
 MAX_CAPTION_UNITS = 950
 REF_PATTERN = re.compile(r"ref ([0-9a-f]{20})")
 KEY_PATTERN = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
@@ -38,6 +39,7 @@ class Draft:
     workspace: Path
     reply_to: int = 0
     parent_material_id: str | None = None
+    context_file: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -98,14 +100,17 @@ def _stage_files(files, directory):
     return documents
 
 
-def _checked_caption(body, reference):
-    caption = f"{body.strip()}\n\nref {reference}"
-    if len(caption.encode("utf-16-le")) // 2 > MAX_CAPTION_UNITS:
-        raise DispatchError("material_caption_too_long")
-    return caption
+def _checked_body(body, reference, *, has_file):
+    text = f"{body.strip()}\n\nref {reference}"
+    limit = MAX_CAPTION_UNITS if has_file else MAX_TEXT_UNITS
+    if len(text.encode("utf-16-le")) // 2 > limit:
+        raise DispatchError(
+            "material_caption_too_long" if has_file else "material_text_too_long"
+        )
+    return text
 
 
-async def _check_owner(session, owner_id):
+async def check_owner(session, owner_id):
     status = await call(session, "tg_auth_status")
     if (
         status.get("authorized") is not True
@@ -114,8 +119,8 @@ async def _check_owner(session, owner_id):
         raise DispatchError("telegram_owner_account_required")
 
 
-async def _check_actions(session, scope):
-    await _check_owner(session, scope.owner_id)
+async def check_actions(session, scope):
+    await check_owner(session, scope.owner_id)
     policy = await call(session, "tg_get_actions_policy")
     guards = (
         "actions_enabled",
@@ -132,9 +137,10 @@ async def _check_actions(session, scope):
         raise DispatchError("guarded_action_policy_required")
     if str(scope.channel_id) not in policy.get("allowed_targets", []):
         raise DispatchError("materials_channel_missing_from_actions_allowlist")
+    return policy
 
 
-async def _preview(actions, tool, args):
+async def preview_action(actions, tool, args):
     preview = await call(actions, tool, dry_run=True, **args)
     if preview.get("success") is not True or preview.get("dry_run") is not True:
         raise DispatchError("actions_preview_rejected")
@@ -248,7 +254,7 @@ def _ready_at(preview):
     return preview["approval_execute_after_ts"] + bool(preview["approval_min_age_sec"])
 
 
-async def _wait_approval(previews):
+async def wait_for_approvals(previews):
     opens = max(_ready_at(preview) for preview in previews)
     closes = min(preview["approval_expires_at_ts"] for preview in previews)
     if max(opens, time.time()) >= closes:
@@ -271,20 +277,20 @@ async def _send_parts(
             ids[part] = message_id
             continue
         reference = secrets.token_hex(10)
-        caption = _checked_caption(body, reference)
+        caption = _checked_body(body, reference, has_file=document is not None)
         tool, args = _tool_args(document, caption, reply_to, channel_id)
-        approval = await _preview(actions, tool, args)
+        approval = await preview_action(actions, tool, args)
         pending.append((part, document is not None, reference, tool, args, approval))
 
     if not pending:
         return ids
 
-    await _wait_approval([approval for *_, approval in pending])
+    await wait_for_approvals([approval for *_, approval in pending])
     for part, has_document, reference, tool, args, approval in pending:
         head = await _history(read, channel_id, limit=1)
         if time.time() >= approval["approval_expires_at_ts"]:
-            approval = await _preview(actions, tool, args)
-            await _wait_approval([approval])
+            approval = await preview_action(actions, tool, args)
+            await wait_for_approvals([approval])
         intent = registry.start_send(
             key=key,
             part=part,
@@ -346,6 +352,17 @@ async def publish(
     workspace = draft.workspace.expanduser().resolve(strict=True)
     if not workspace.is_dir():
         raise DispatchError("workspace_directory_not_found")
+    context_file = None
+    if draft.context_file is not None:
+        supplied = draft.context_file.expanduser()
+        if not supplied.is_absolute():
+            raise DispatchError("material_context_requires_absolute_path")
+        try:
+            context_file = supplied.resolve(strict=True)
+        except OSError:
+            raise DispatchError("material_context_requires_regular_file") from None
+        if not context_file.is_file():
+            raise DispatchError("material_context_requires_regular_file")
     with registry.lock("publisher"), tempfile.TemporaryDirectory(
         dir=registry.directory, prefix="stage-"
     ) as staging:
@@ -363,6 +380,9 @@ async def publish(
             "parent_material_id": draft.parent_material_id,
             "reply_to_message_id": draft.reply_to,
         }
+        # Preserve fingerprints of publications made without local context.
+        if context_file is not None:
+            metadata["context_file"] = str(context_file)
         fingerprint = hashlib.sha256(json_data(metadata).encode()).hexdigest()
         key = publish_key or fingerprint
         previous = registry.publication(key)
@@ -380,8 +400,9 @@ async def publish(
             (part, document, document.original.name)
             for part, document in enumerate(documents[1:], 1)
         )
-        for _, _, body in parts:
-            _checked_caption(body, "0" * 20)
+        headline_length = len(_checked_body(headline, "0" * 20, has_file=bool(documents)))
+        for _, _, body in parts[1:]:
+            _checked_body(body, "0" * 20, has_file=True)
 
         revision = 1
         if draft.parent_material_id:
@@ -399,9 +420,16 @@ async def publish(
             )
 
         async with tool_session(read_url) as read, tool_session(actions_url) as actions:
-            await _check_owner(read, scope.owner_id)
+            await check_owner(read, scope.owner_id)
             if not intents or any(part not in intents for part, _, _ in parts):
-                await _check_actions(actions, scope)
+                policy = await check_actions(actions, scope)
+                configured_limit = policy.get("max_message_len")
+                if (
+                    not documents
+                    and type(configured_limit) is int
+                    and headline_length > configured_limit
+                ):
+                    raise DispatchError("actions_message_limit_below_material_length")
             if (
                 draft.reply_to
                 and await exact_message(read, scope.channel_id, draft.reply_to) is None

@@ -23,6 +23,7 @@ from tganalytics.dispatcher import (  # noqa: E402
 from tganalytics.dispatcher.bb_runner import BB  # noqa: E402
 from tganalytics.dispatcher.daemon import Dispatcher  # noqa: E402
 from tganalytics.dispatcher.registry import Registry  # noqa: E402
+from tganalytics.dispatcher.voice_reply import DEFAULT_ASR_URL  # noqa: E402
 
 
 def parser():
@@ -48,6 +49,7 @@ def parser():
         default=os.environ.get("TG_MATERIALS_STATE_DIR", DEFAULT_STATE),
     )
     cli.add_argument("--read-url", default=os.environ.get("TG_READ_MCP_URL", READ_URL))
+    cli.add_argument("--asr-url", default=os.environ.get("TG_LOCAL_ASR_URL", DEFAULT_ASR_URL))
     return cli
 
 
@@ -59,6 +61,7 @@ async def serve(args):
             BB(args.bb, args.project, workspace, args.machine),
             socket=str(args.event_socket.expanduser()),
             read_url=args.read_url,
+            asr_url=args.asr_url,
         )
         task = asyncio.create_task(daemon.run())
         loop = asyncio.get_running_loop()

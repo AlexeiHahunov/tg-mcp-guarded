@@ -34,6 +34,9 @@ def parser():
         "--file", action="append", type=Path, default=[], help="Repeat for each file"
     )
     cli.add_argument(
+        "--context-file", type=Path, help="Absolute path to local context for replies"
+    )
+    cli.add_argument(
         "--summary", default="", help="Brief introduction or a text-only material"
     )
     cli.add_argument("--source-thread", default=os.environ.get("BB_THREAD_ID"))
@@ -80,6 +83,7 @@ def main():
         args.workspace,
         args.reply_to,
         args.parent_material_id,
+        args.context_file,
     )
     try:
         scope = TelegramScope.from_env()
