@@ -34,10 +34,25 @@ def keep_ids(value: str) -> set[int]:
     return ids
 
 
+def delete_ranges(value: str) -> list[tuple[int, int]]:
+    try:
+        ranges = []
+        for item in value.split(","):
+            first, separator, last = item.partition("-")
+            bounds = int(first), int(last if separator else first)
+            if not 0 < bounds[0] <= bounds[1]:
+                raise ValueError
+            ranges.append(bounds)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected comma-separated message IDs or closed ranges") from None
+    return ranges
+
+
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--channel", type=int, required=True, help="Assert configured channel ID")
     cli.add_argument("--keep-ids", type=keep_ids, required=True)
+    cli.add_argument("--delete-ids", type=delete_ranges, help="Approved message IDs and closed ranges, required for --apply")
     mode = cli.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", action="store_true", help="List posts using READ only")
     mode.add_argument("--apply", action="store_true", help="Delete unkept posts through Actions")
@@ -130,13 +145,23 @@ async def delete_posts(actions, channel, ids):
 async def cleanup(args, scope):
     if args.channel != scope.channel_id:
         raise DispatchError("materials_channel_does_not_match_configuration")
+    if args.apply and not args.delete_ids:
+        raise DispatchError("channel_cleanup_delete_ids_required")
     async with tool_session(args.read_url) as read:
         await check_owner(read, scope.owner_id)
         before = await channel_ids(read, args.channel)
         if missing := args.keep_ids - before:
             missing_ids = ",".join(map(str, sorted(missing)))
             raise DispatchError(f"channel_cleanup_keep_ids_missing:{missing_ids}")
-        remove = sorted(before - args.keep_ids)
+        remove = before - args.keep_ids
+        if args.delete_ids:
+            selected = {
+                mid for mid in before if any(first <= mid <= last for first, last in args.delete_ids)
+            }
+            if selected & args.keep_ids:
+                raise DispatchError("channel_cleanup_delete_ids_overlap_keep_ids")
+            remove = selected
+        remove = sorted(remove)
         plan = {
             "channel_id": args.channel,
             "keep_ids": sorted(args.keep_ids),
@@ -150,7 +175,8 @@ async def cleanup(args, scope):
             async with tool_session(args.actions_url) as actions:
                 await check_actions(actions, scope)
                 await delete_posts(actions, args.channel, remove)
-            if await channel_ids(read, args.channel) != args.keep_ids:
+            after = await channel_ids(read, args.channel)
+            if set(remove) & after or (before - set(remove)) - after:
                 raise DispatchError("channel_cleanup_readback_mismatch")
         return dict(plan, readback_verified=True)
 

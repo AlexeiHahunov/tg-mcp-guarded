@@ -969,15 +969,21 @@ async def test_cleanup_previews_exact_ids_and_preserves_every_kept_post(tmp_path
         assert test.tg.action_previews == {} and test.tg.deleted == []
         assert set(test.tg.posts) == set(ids)
 
-        rc, result = await test.cleanup("--keep-ids", f"{ids[0]},900", "--apply")
+        rc, result = await test.cleanup(*args, "--apply")
+        assert rc == 1 and result["error"] == "channel_cleanup_delete_ids_required"
+        selection = "--delete-ids", ",".join(preview["delete_ranges"])
+        rc, result = await test.cleanup("--keep-ids", f"{ids[0]},900", *selection, "--apply")
         assert rc == 1 and result["error"] == "channel_cleanup_keep_ids_missing:900"
         assert test.tg.action_previews == {} and test.tg.deleted == []
 
-        rc, result = await test.cleanup(*args, "--apply")
+        rc, result = await test.cleanup(*args, "--delete-ids", str(ids[0]), "--apply")
+        assert rc == 1 and result["error"] == "channel_cleanup_delete_ids_overlap_keep_ids"
+        fresh = await test.tg.channel_post("a fresh post published after the preview")
+        rc, result = await test.cleanup(*args, *selection, "--apply")
         assert rc == 0 and result["readback_verified"] is True
-        assert set(test.tg.posts) == keep
+        assert set(test.tg.posts) == keep | {fresh}
         assert [len(chunk) for chunk in test.tg.deleted] == [100, 100, 6]
         assert [mid for chunk in test.tg.deleted for mid in chunk] == sorted(set(ids) - keep)
-        rc, result = await test.cleanup(*args, "--apply")
+        rc, result = await test.cleanup(*args, *selection, "--apply")
         assert rc == 0 and result["delete_count"] == 0
         assert len(test.tg.deleted) == 3
