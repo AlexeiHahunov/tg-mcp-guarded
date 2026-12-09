@@ -560,6 +560,8 @@ async def safe_call(
     operation_type: str = "api",
     operation_target_id: int | None = None,
     timeout: float = 30.0,
+    redact_errors: bool = False,
+    flood_wait_errors: tuple[type[Exception], ...] = (FloodWaitError,),
     **kwargs,
 ) -> Any:
     """
@@ -571,6 +573,8 @@ async def safe_call(
         max_retries: Максимальное количество повторов
         operation_type: Тип операции ("api", "dm", "join", "group_msg") для квот
         timeout: Таймаут на один вызов в секундах (default: 30s)
+        redact_errors: Log the exception type only for sensitive requests
+        flood_wait_errors: Telegram wait errors handled by the flood policy
         **kwargs: Keyword аргументы функции
     """
     limiter = get_rate_limiter()
@@ -632,7 +636,7 @@ async def safe_call(
 
             return result
 
-        except FloodWaitError as e:
+        except flood_wait_errors as e:
             retry_count += 1
             wait_time = int(getattr(e, "seconds", 1))
 
@@ -657,8 +661,9 @@ async def safe_call(
             raise
 
         except Exception as e:
-            logger.error(f"[SAFE] Error in {getattr(func, '__name__', 'anonymous')}: {e}")
-            raise e
+            detail = type(e).__name__ if redact_errors else e
+            logger.error("[SAFE] Error in %s: %s", getattr(func, "__name__", "anonymous"), detail)
+            raise
 
     raise Exception(f"[SAFE] Unexpected end of retry loop for {getattr(func, '__name__', 'anonymous')}")
 

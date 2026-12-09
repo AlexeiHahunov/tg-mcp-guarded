@@ -13,10 +13,13 @@ from pathlib import Path
 from telethon import events, types, utils
 
 from mcp_read_reactions import extract_own_reactions, own_reaction_date
+from mcp_read_voice import VoiceReader
 from tganalytics.infra.event_socket import EventSocket, transport_connected
 from tganalytics.infra.event_spool import OWNER_REACTION_EMOJI, EventSpool
 from tganalytics.infra.limiter import safe_call
 from tganalytics.infra.peer_subscription import PeerSubscriptionError, resolve_peer
+from tganalytics.infra.voice_ipc import VoiceScope
+from tganalytics.infra.voice_telegram import require_voice_session
 
 logger = logging.getLogger(__name__)
 OWNER_REACTION = types.ReactionEmoji(OWNER_REACTION_EMOJI)
@@ -24,7 +27,8 @@ CHANNEL_RECONCILE_PAGE = 200
 
 
 class ReadEventHub:
-    def __init__(self, ctx, socket_path: Path, account_id: int, watch_chats: set[int]):
+    def __init__(self, ctx, socket_path: Path, account_id: int, watch_chats: set[int],
+                 *, voice=None):
         if account_id <= 0 or not watch_chats or any(
             utils.resolve_id(peer)[1] is not types.PeerChannel for peer in watch_chats
         ):
@@ -35,6 +39,7 @@ class ReadEventHub:
         self.socket_path = socket_path
         self.account_id = account_id
         self.watch_chats = watch_chats
+        self.voice = voice
         self._channel_lock = asyncio.Lock()
         self._reaction_reads = asyncio.Semaphore(4)
         self._targets = {}
@@ -52,9 +57,15 @@ class ReadEventHub:
         watch_chats = {
             int(peer) for peer in os.environ.get("TG_EVENT_WATCH_CHATS", "").replace(",", " ").split()
         }
+        account_id = int(os.environ.get("TG_EVENT_ACCOUNT_ID", "0"))
+        scope = VoiceScope.from_env("TG_VOICE_MODE", account_id)
+        voice = None
+        if scope.mode != "off":
+            require_voice_session("read")
+            voice = VoiceReader(scope, Path(os.environ["TG_VOICE_SPOOL_DIR"]).expanduser())
         return cls(
             ctx, Path(os.environ["TG_EVENT_SOCKET"].strip()).expanduser(),
-            int(os.environ.get("TG_EVENT_ACCOUNT_ID", "0")), watch_chats,
+            account_id, watch_chats, voice=voice,
         )
 
     @asynccontextmanager
@@ -73,6 +84,7 @@ class ReadEventHub:
                 state_dir / "events.sqlite3", self.account_id, self.watch_chats,
                 include_owner_outgoing=True, allow_dm_reactions=True,
                 allow_unsigned_channel_outgoing=True,
+                allow_voice_messages=self.voice is not None,
             )
             self.socket = EventSocket(
                 self.spool, self._transport_ready,
@@ -92,6 +104,8 @@ class ReadEventHub:
                     if self._client is not None:
                         self._client.remove_event_handler(self._on_reaction)
                         self._client.remove_event_handler(self._on_channel_message)
+                        if self.voice is not None:
+                            self._client.remove_event_handler(self._on_voice_message)
                     await self.ctx.release_session()
                     await server.wait_closed()
                     self.socket_path.unlink(missing_ok=True)
@@ -140,11 +154,14 @@ class ReadEventHub:
                 self._on_reaction, events.Raw((types.UpdateMessageReactions, types.UpdateEditMessage)),
             )
             client.add_event_handler(self._on_channel_message, events.NewMessage())
+            if self.voice is not None:
+                client.add_event_handler(self._on_voice_message, events.NewMessage())
 
         for peer in sorted(self.watch_chats):
             await self._reconcile_channel(client, peer)
-        if catch_up:
-            # Telethon queues a difference request. First boot observes new DM updates only.
+        if catch_up or self.voice is not None:
+            # Catch up voice updates from the activation window after process restarts.
+            # Reaction timestamps and channel checkpoints retain their own filters.
             await safe_call(client.catch_up, operation_type="api")
 
     async def _reconcile_channel(self, client, peer: int):
@@ -180,6 +197,9 @@ class ReadEventHub:
                 checkpoint = message.id
             if len(rows) < CHANNEL_RECONCILE_PAGE:
                 return
+
+    async def _on_voice_message(self, event):
+        await self.voice.observe(event, self._client, self.socket)
 
     async def _on_channel_message(self, event):
         peer = event.chat_id

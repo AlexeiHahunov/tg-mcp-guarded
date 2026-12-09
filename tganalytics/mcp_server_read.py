@@ -35,6 +35,8 @@ EMBEDDED_EVENTS = (os.environ.get("TG_RECEIVE_UPDATES") == "1"
 
 
 class ReadMCP(FastMCP):
+    event_hub = None
+
     def streamable_http_app(self):
         app = super().streamable_http_app()
         if EMBEDDED_EVENTS:
@@ -44,8 +46,13 @@ class ReadMCP(FastMCP):
 
             @asynccontextmanager
             async def lifespan(http_app):
-                async with ReadEventHub.from_env(ctx).run(), mcp_lifespan(http_app) as state:
-                    yield state
+                hub = ReadEventHub.from_env(ctx)
+                async with hub.run(), mcp_lifespan(http_app) as state:
+                    self.event_hub = hub
+                    try:
+                        yield state
+                    finally:
+                        self.event_hub = None
 
             app.router.lifespan_context = lifespan
         return app
@@ -53,6 +60,7 @@ class ReadMCP(FastMCP):
 
 ctx = MCPServerContext(
     allow_session_switch=ALLOW_SESSION_SWITCH, server_profile="read", keep_connected=EMBEDDED_EVENTS,
+    require_existing_auth=EMBEDDED_EVENTS and os.environ.get("TG_VOICE_MODE", "off") != "off",
 )
 mcp = ReadMCP(SERVER_NAME)
 
@@ -71,6 +79,24 @@ async def tg_get_events(after_seq: int = 0, limit: int = 20, timeout_seconds: in
     if not path:
         return {"error": "event_receiver_not_configured"}
     return await read_event_socket(path, after_seq, limit, timeout_seconds)
+
+
+@mcp.tool(annotations={"readOnlyHint": True})
+async def tg_download_voice_audio(
+    expected_account_id: int, chat_id: int, message_id: int, expected_document_id: int,
+) -> dict:
+    """Stage an exact eligible voice note in the private local voice spool.
+
+    Returns a temporary filename. The local worker removes it after use.
+    """
+    hub = mcp.event_hub
+    if hub is None or hub.voice is None:
+        return {"success": False, "error_code": "voice_read_disabled"}
+    if not hub.socket.ready:
+        return {"success": False, "error_code": "voice_telegram_unavailable"}
+    return await hub.voice.download_result(
+        ctx.client, expected_account_id, chat_id, message_id, expected_document_id,
+    )
 
 
 @mcp.tool()

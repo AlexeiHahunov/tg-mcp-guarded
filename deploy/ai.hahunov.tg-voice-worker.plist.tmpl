@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>ai.hahunov.tg-voice-worker</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__PYTHON__</string>
+        <string>__RELEASE_DIR__/scripts/telegram_voice_worker.py</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>__RELEASE_DIR__</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>TG_EVENT_ACCOUNT_ID</key>
+        <string>__TG_EVENT_ACCOUNT_ID__</string>
+        <key>TG_EVENT_SOCKET</key>
+        <string>__EVENT_SOCKET__</string>
+        <key>TG_READ_MCP_URL</key>
+        <string>http://127.0.0.1:18792/mcp</string>
+        <key>TG_VOICE_MODE</key>
+        <string>__VOICE_MODE__</string>
+        <key>TG_VOICE_ACTIVATION_EPOCH</key>
+        <string>__VOICE_ACTIVATION_EPOCH__</string>
+        <key>TG_VOICE_SPOOL_DIR</key>
+        <string>__VOICE_SPOOL_DIR__</string>
+        <key>TG_VOICE_DELIVERY_SOCKET</key>
+        <string>__VOICE_DELIVERY_SOCKET__</string>
+        <key>TG_VOICE_WORKER_STATE_DIR</key>
+        <string>__VOICE_WORKER_STATE_DIR__</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+    <key>StandardOutPath</key>
+    <string>__VOICE_WORKER_STATE_DIR__/worker.log</string>
+    <key>StandardErrorPath</key>
+    <string>__VOICE_WORKER_STATE_DIR__/worker.log</string>
+    <key>Umask</key>
+    <integer>63</integer>
+</dict>
+</plist>

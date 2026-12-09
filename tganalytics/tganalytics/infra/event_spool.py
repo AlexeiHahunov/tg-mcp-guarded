@@ -10,6 +10,14 @@ import time
 import uuid
 from pathlib import Path
 
+from .voice_ipc import MAX_AUDIO_BYTES, VoiceKey, VoiceRejected
+
+VOICE_FIELDS = (
+    "kind", "chat_id", "peer_kind", "message_id", "outgoing", "sender_id",
+    "document_id", "mime_type", "duration", "file_size", "participants_count",
+    "date", "date_epoch", "has_caption",
+)
+
 
 OWNER_REACTION_EMOJI = "👾"
 
@@ -22,7 +30,10 @@ class EventSpool:
     def __init__(
         self, path: Path, account_id: int, peers: set[int], max_events: int = 10000,
         restore_peers: bool = False, include_owner_outgoing: bool = False,
-        *, allow_dm_reactions: bool = False, allow_unsigned_channel_outgoing: bool = False,
+        *,
+        allow_dm_reactions: bool = False,
+        allow_unsigned_channel_outgoing: bool = False,
+        allow_voice_messages: bool = False,
     ):
         if not peers or account_id <= 0 or max_events < 1:
             raise ValueError("account, peers and positive retention are required")
@@ -62,6 +73,7 @@ class EventSpool:
         self.account_id = account_id
         self.include_owner_outgoing = include_owner_outgoing is True
         self.allow_dm_reactions = allow_dm_reactions is True
+        self.allow_voice_messages = allow_voice_messages is True
         self.allow_unsigned_channel_outgoing = allow_unsigned_channel_outgoing is True
         if self.allow_dm_reactions:
             self.db.execute(
@@ -117,6 +129,8 @@ class EventSpool:
                 and payload.get("reactor_id") == self.account_id
                 and payload.get("emoji") == OWNER_REACTION_EMOJI
             )
+        if kind == "voice_message":
+            return self.allow_voice_messages and self._accepts_voice(payload)
         if peer not in self.peers:
             return False
         outgoing = payload.get("outgoing")
@@ -129,6 +143,30 @@ class EventSpool:
                 and peer < -1_000_000_000_000 and sender is None
             )
         ))
+
+    def _accepts_voice(self, payload):
+        peer = payload["chat_id"]
+        kind = payload.get("peer_kind")
+        count = payload.get("participants_count")
+        try:
+            VoiceKey(self.account_id, peer, payload.get("message_id"), payload.get("document_id"))
+        except VoiceRejected:
+            return False
+        return (
+            (kind == "saved" and peer == self.account_id and count is None)
+            or (kind == "direct" and peer > 0 and peer != self.account_id and count is None)
+            or (kind == "chat" and -1_000_000_000_000 < peer < 0
+                and type(count) is int and 1 <= count <= 5)
+            or (kind == "megagroup" and peer < -1_000_000_000_000
+                and type(count) is int and 1 <= count <= 5)
+        ) and (
+            all(field in payload for field in VOICE_FIELDS)
+            and type(payload.get("outgoing")) is bool
+            and type(payload.get("file_size")) is int
+            and 0 < payload["file_size"] <= MAX_AUDIO_BYTES
+            and type(payload.get("date_epoch")) is int
+            and (not payload["outgoing"] or payload.get("sender_id") == self.account_id)
+        )
 
     def _record_reaction_revision(self, payload: dict) -> str | None:
         fields = {name: payload[name] for name in (
@@ -155,12 +193,19 @@ class EventSpool:
         if not self._accepts(payload):
             return False
         kind = payload.get("kind")
+        if kind == "voice_message":
+            payload = {field: payload[field] for field in VOICE_FIELDS}
         encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False)
         with self.db:
             if kind == "owner_reaction":
                 key = self._record_reaction_revision(payload)
                 if key is None:
                     return False
+            elif kind == "voice_message":
+                key = _fingerprint({
+                    "kind": kind, "account_id": self.account_id, "chat_id": payload["chat_id"],
+                    "message_id": payload["message_id"], "document_id": payload["document_id"],
+                })
             elif kind == "channel_owner_reply":
                 key = _fingerprint({
                     "kind": kind, "account_id": self.account_id,
@@ -176,7 +221,7 @@ class EventSpool:
                 "INSERT OR IGNORE INTO events(event_key,payload,received) VALUES (?,?,?)",
                 (key, encoded, time.time()),
             )
-            if kind != "owner_reaction":
+            if kind not in {"owner_reaction", "voice_message"}:
                 self.db.execute(
                     "INSERT INTO checkpoints VALUES (?,?) ON CONFLICT(peer) DO UPDATE SET "
                     "message_id=MAX(message_id, excluded.message_id)",

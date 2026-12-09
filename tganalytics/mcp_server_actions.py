@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -240,10 +241,34 @@ def _parse_allowlist(raw: str) -> set[str]:
 
 ALLOWED_TARGETS = _parse_allowlist(os.environ.get("TG_ACTIONS_ALLOWED_GROUPS", ""))
 
-mcp = FastMCP(SERVER_NAME)
+VOICE_DELIVERY_ENABLED = os.environ.get("TG_VOICE_DELIVERY_MODE", "off") != "off"
+
+
+class ActionsMCP(FastMCP):
+    def streamable_http_app(self):
+        app = super().streamable_http_app()
+        if VOICE_DELIVERY_ENABLED:
+            from mcp_voice_delivery import voice_delivery_from_env
+
+            mcp_lifespan = app.router.lifespan_context
+
+            @asynccontextmanager
+            async def lifespan(http_app):
+                async with voice_delivery_from_env(
+                    ctx, actions_enabled=ACTIONS_ENABLED, unsafe_override=UNSAFE_OVERRIDE,
+                ), mcp_lifespan(http_app) as state:
+                    yield state
+
+            app.router.lifespan_context = lifespan
+        return app
+
+
 ctx = MCPServerContext(
-    allow_session_switch=ALLOW_SESSION_SWITCH, server_profile="actions"
+    allow_session_switch=ALLOW_SESSION_SWITCH, server_profile="actions",
+    keep_connected=VOICE_DELIVERY_ENABLED,
+    require_existing_auth=VOICE_DELIVERY_ENABLED,
 )
+mcp = ActionsMCP(SERVER_NAME)
 
 
 def _check_target_allowed(group: str) -> tuple[bool, str | None]:

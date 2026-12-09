@@ -393,13 +393,14 @@ class MCPServerContext:
         sessions_dir: str | None = None,
         allow_session_switch: bool = True,
         server_profile: str = "read",
-        *, keep_connected: bool = False,
+        *, keep_connected: bool = False, require_existing_auth: bool = False,
     ):
         self.sessions_dir = str(
             resolve_state_path(sessions_dir or os.environ.get("TG_SESSIONS_DIR", ""), "sessions")
         )
         self.allow_session_switch = allow_session_switch and not keep_connected
         self.server_profile = server_profile
+        self.require_existing_auth = require_existing_auth
         self._connection_lock = asyncio.Lock() if keep_connected else None
 
         self._client = None
@@ -583,6 +584,10 @@ class MCPServerContext:
         if self._manager is None:
             await self.acquire_session()
             session_path = os.environ.get("TG_SESSION_PATH", "").strip()
+            if self.require_existing_auth and (
+                not session_path or not Path(_resolve_session_path(session_path)).is_file()
+            ):
+                raise RuntimeError("Existing Telegram session required")
             if session_path:
                 self._set_current_session_path(session_path)
                 session_name = os.path.basename(session_path).replace(".session", "")
@@ -592,6 +597,8 @@ class MCPServerContext:
                 client = get_client()
 
             try:
+                if self.require_existing_auth and not client.session.auth_key:
+                    raise RuntimeError("Existing Telegram authorization required")
                 await self._connect_client(client, session_name)
             except (Exception, asyncio.CancelledError):
                 if self._connection_lock is not None:

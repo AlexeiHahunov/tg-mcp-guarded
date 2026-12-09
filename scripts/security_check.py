@@ -3,6 +3,7 @@
 Скрипт для проверки безопасности проекта tg-mcp
 """
 
+import argparse
 import os
 import stat
 from pathlib import Path
@@ -32,6 +33,10 @@ def check_git_ignored(file_path):
         return False
 
 def main():
+    parser = argparse.ArgumentParser(description="Check local Telegram MCP security settings")
+    parser.add_argument("--offline", action="store_true", help="Do not open a Telegram session")
+    offline = parser.parse_args().offline
+
     print("🔍 Проверка безопасности проекта tg-mcp\n")
     
     # Проверка .env файла
@@ -45,6 +50,8 @@ def main():
             print("   ✅ Правильные права доступа (600)")
         else:
             print("   ⚠️  Рекомендуется установить права 600")
+    elif offline:
+        print("   ℹ️  Локальный .env отсутствует")
     else:
         print("   ⚠️  .env файл не найден")
     
@@ -71,18 +78,21 @@ def main():
     
     # Проверка подключения к Telegram
     print("\n3. Проверка подключения к Telegram:")
-    try:
-        import asyncio
-        from tg_core.infra.tele_client import test_connection
+    if offline:
+        print("   ℹ️  Пропущено по --offline")
+    else:
+        try:
+            import asyncio
+            from tg_core.infra.tele_client import test_connection
 
-        success = asyncio.run(test_connection())
-        if success:
-            print("   ✅ Подключение к Telegram успешно")
-        else:
-            print("   ❌ Подключение к Telegram не удалось (см. вывод выше)")
-    except Exception as e:
-        print(f"   ❌ Ошибка проверки: {e}")
-    
+            success = asyncio.run(test_connection())
+            if success:
+                print("   ✅ Подключение к Telegram успешно")
+            else:
+                print("   ❌ Подключение к Telegram не удалось (см. вывод выше)")
+        except Exception as e:
+            print(f"   ❌ Ошибка проверки: {e}")
+
     # Проверка зависимостей
     print("\n4. Проверка зависимостей:")
     try:
