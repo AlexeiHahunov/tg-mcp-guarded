@@ -1,18 +1,20 @@
 """Hermes routing crosses the guarded socket, registry and JSON command boundary."""
 
 import asyncio
-from datetime import datetime, timezone
 import json
 import os
 import shlex
 import sqlite3
 import sys
 import time
+from argparse import Namespace
+from datetime import datetime, timezone
 
 import pytest
 from starlette.responses import JSONResponse, Response
 
-from tganalytics.dispatcher import DispatchError
+from scripts.telegram_event_dispatcher import audit
+from tganalytics.dispatcher import DispatchError, TelegramScope
 from tganalytics.dispatcher.daemon import Dispatcher
 from tganalytics.dispatcher.hermes_bridge import WatchRouter
 from tganalytics.infra.event_socket import read_event_socket
@@ -34,6 +36,13 @@ class Relay:
         if self.fail:
             raise DispatchError("test_lost_ack")
         return {"ok": True}
+
+
+@pytest.mark.asyncio
+async def test_cutover_audit_reports_scope_mismatch(tmp_path):
+    async with stand(tmp_path) as test:
+        with pytest.raises(DispatchError, match="read_event_scope_unavailable"):
+            await audit(Namespace(event_socket=test.socket), TelegramScope(OWNER_ID + 1, CHANNEL))
 
 
 @pytest.mark.asyncio
@@ -69,6 +78,37 @@ async def test_cursor_survives_unknown_hermes_ack_and_legacy_route_remains_exclu
         dispatcher.legacy_reactions = False
         await dispatcher.receive(timeout=0)
         assert len(relay.calls) == 3  # Neither previously assigned reaction crossed lanes.
+
+
+@pytest.mark.asyncio
+async def test_reserved_reaction_survives_read_retention_and_route_switch(tmp_path):
+    async with stand(tmp_path, max_events=1) as test:
+        relay = Relay()
+        dispatcher = Dispatcher(
+            test.registry, None, socket=str(test.socket), read_url=test.read, hermes=relay
+        )
+        await dispatcher.receive(timeout=0)
+        await test.tg.reaction(90, False)
+        relay.fail = True
+        with pytest.raises(DispatchError, match="lost_ack"):
+            await dispatcher.receive(timeout=0)
+        [reserved] = test.records()
+        assert reserved["status"] == "routing_hermes"
+
+        await test.tg.reaction(91, True)  # The READ spool evicts the first event.
+        relay.fail = False
+        dispatcher = Dispatcher(
+            test.registry, None, socket=str(test.socket), read_url=test.read,
+            hermes=relay, legacy_reactions=True,
+        )
+        await dispatcher.receive(timeout=0)
+        await dispatcher.receive(timeout=0)
+        assert [row["status"] for row in test.records()] == ["routed_hermes", "pending"]
+        deliveries = [event for _, request in relay.calls for event in request.get("events", [])]
+        assert deliveries[0] == deliveries[1]
+        assert len(deliveries) == 2
+        assert "message_text" not in deliveries[1]
+        assert test.records()[0]["payload_json"] is None
 
 
 @pytest.mark.asyncio

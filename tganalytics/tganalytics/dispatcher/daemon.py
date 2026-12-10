@@ -249,6 +249,14 @@ class Dispatcher:
 
     async def receive(self, timeout=30):
         known_stream, after = self.registry.cursor()
+        if self.hermes is not None and known_stream:
+            # A reserved reaction outlives READ retention and stream replacement.
+            reserved = self.registry.pending_hermes_reactions()
+            if reserved:
+                await self.hermes.request("ingest", events=reserved)
+                self.registry.ingest(
+                    known_stream, after, [], routed_keys=[event["event_key"] for event in reserved]
+                )
         result = await read_event_socket(
             self.socket, after, limit=20, timeout_seconds=timeout if known_stream else 0
         )

@@ -13,6 +13,11 @@ from pathlib import Path
 
 from . import DispatchError, TelegramScope
 
+HERMES_REACTION_FIELDS = (
+    "version", "stream_id", "seq", "event_key", "account_id", "kind", "chat_id", "message_id",
+    "sender_id", "reactor_id", "emoji", "outgoing", "received_at", "date",
+)
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS telegram_scope (
     singleton INTEGER PRIMARY KEY CHECK (singleton=1),
@@ -260,23 +265,37 @@ class Registry:
         accepted = []
         with self.db:
             for event, revision in reactions:
+                replay = {field: event[field] for field in HERMES_REACTION_FIELDS}
                 self.db.execute(
                     "INSERT OR IGNORE INTO dispatched_events "
-                    "(event_key,kind,chat_id,message_id,revision,status,updated_at) VALUES (?,?,?,?,?,?,?)",
+                    "(event_key,kind,chat_id,message_id,revision,payload_json,status,updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(event_key) DO UPDATE SET payload_json=excluded.payload_json "
+                    "WHERE status='routing_hermes' AND payload_json IS NULL",
                     (event["event_key"], event["kind"], event["chat_id"], event["message_id"],
-                     revision, "routing_hermes", time.time()),
+                     revision, json_data(replay), "routing_hermes", time.time()),
                 )
-                row = self.db.execute("SELECT status FROM dispatched_events WHERE event_key=?",
-                                      (event["event_key"],)).fetchone()
-                if row is not None and row["status"] == "routing_hermes":
-                    accepted.append(event)
+                row = self.db.execute(
+                    "SELECT payload_json FROM dispatched_events "
+                    "WHERE event_key=? AND status='routing_hermes'",
+                    (event["event_key"],),
+                ).fetchone()
+                if row is not None:
+                    accepted.append(json.loads(row["payload_json"]))
         return accepted
+
+    def pending_hermes_reactions(self):
+        rows = self.db.execute(
+            "SELECT payload_json FROM dispatched_events WHERE status='routing_hermes' "
+            "AND payload_json IS NOT NULL ORDER BY rowid LIMIT 20"
+        )
+        return [json.loads(row["payload_json"]) for row in rows]
 
     def ingest(self, stream_id, last_seq, events, *, routed_keys=()):
         now = time.time()
         with self.db:
             self.db.executemany(
-                "UPDATE dispatched_events SET status='routed_hermes',updated_at=? "
+                "UPDATE dispatched_events SET status='routed_hermes',payload_json=NULL,updated_at=? "
                 "WHERE event_key=? AND status='routing_hermes'",
                 [(now, key) for key in routed_keys],
             )

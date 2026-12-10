@@ -18,6 +18,7 @@ from tganalytics.dispatcher import (  # noqa: E402
     DEFAULT_SOCKET,
     DEFAULT_STATE,
     READ_URL,
+    DispatchError,
     TelegramScope,
     diagnostic,
 )
