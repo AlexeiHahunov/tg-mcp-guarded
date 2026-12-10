@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import DispatchError
+from .hermes_bridge import hermes_material
 from .mcp_client import call, exact_message, tool_session
 from .registry import Registry, json_data
 
@@ -336,6 +337,7 @@ async def publish(
     actions_url,
     publish_key: str | None = None,
     dry_run=False,
+    hermes=None,
 ):
     scope = registry.scope
     if (
@@ -391,7 +393,14 @@ async def publish(
             row["fingerprint"] != fingerprint for row in intents.values()
         ):
             raise DispatchError("publish_key_already_bound_to_different_material")
+        relay_to_hermes = hermes_material(draft.task_key) and not dry_run
+        if relay_to_hermes:
+            if hermes is None:
+                raise DispatchError("hermes_material_route_unavailable")
+            await hermes.request("prepare_publication", publish_key=key, task_key=draft.task_key)
         if previous is not None:
+            if relay_to_hermes:
+                await hermes.request("register_publication", receipt=hermes.receipt(previous))
             return dict(previous, already_published=True)
 
         headline = "\n\n".join(filter(None, (metadata["title"], metadata["summary"])))
@@ -470,4 +479,6 @@ async def publish(
             created_at=datetime.now(timezone.utc).isoformat(),
             ids=[ids[part] for part, _, _ in parts],
         )
+        if relay_to_hermes:
+            await hermes.request("register_publication", receipt=hermes.receipt(result))
         return dict(result, already_published=False)

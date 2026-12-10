@@ -476,7 +476,7 @@ class Stand:
 
 
 @asynccontextmanager
-async def stand(tmp_path, *, max_events=100, asr=None):
+async def stand(tmp_path, *, max_events=100, asr=None, watched=False):
     state_path = tmp_path / "state"
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="tg-") as directory, Registry(
         state_path, SCOPE
@@ -491,7 +491,19 @@ async def stand(tmp_path, *, max_events=100, asr=None):
             allow_dm_reactions=True,
             allow_unsigned_channel_outgoing=True,
         )
-        pushed = EventSocket(spool)
+        async def subscribe(peer):
+            return spool.watch_peer(peer, 0)
+
+        async def unsubscribe(peer):
+            spool.unwatch_peer(peer)
+
+        async def history(peer, watermark):
+            return {"chat_id": peer, "after_message_id": watermark, "events": [], "complete": True}
+
+        pushed = EventSocket(
+            spool, subscribe=subscribe if watched else None,
+            unsubscribe=unsubscribe if watched else None, watch_history=history if watched else None,
+        )
         await pushed.set_ready(True)
         server = await pushed.start(path)
         tg = TestTelegram(pushed)

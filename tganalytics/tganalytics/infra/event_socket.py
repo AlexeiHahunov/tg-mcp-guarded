@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 import stat
+from uuid import uuid4
 from pathlib import Path
 
 from .peer_subscription import PeerSubscriptionError, username_hint
@@ -19,7 +20,7 @@ def transport_connected(client) -> bool:
 
 
 async def read_event_socket(
-    path: str, after_seq: int = 0, limit: int = 20, timeout_seconds: int = 0
+    path: str, after_seq: int = 0, limit: int = 20, timeout_seconds: int = 0, **command,
 ) -> dict:
     if not 0 <= timeout_seconds <= 50 or after_seq < 0 or not 1 <= limit <= 100:
         raise ValueError("invalid event request")
@@ -34,14 +35,16 @@ async def read_event_socket(
                         "after_seq": after_seq,
                         "limit": limit,
                         "timeout_seconds": timeout_seconds,
+                        **command,
                     }
                 ).encode()
                 + b"\n"
             )
             await writer.drain()
-            data = await asyncio.wait_for(reader.readline(), timeout_seconds + 3)
+            deadline = 10 if command else timeout_seconds + 3
+            data = await asyncio.wait_for(reader.readline(), deadline)
             if not data:
-                raise ValueError("receiver disconnected")
+                return {"error": "event_receiver_unavailable"}
             return json.loads(data)
         finally:
             writer.close()
@@ -59,17 +62,22 @@ class EventSocket:
         *,
         outgoing_sender_id=None,
         subscribe_hint=None,
+        unsubscribe=None,
+        watch_history=None,
     ):
         self.spool = spool
         self.changed = asyncio.Condition()
         self.transport_connected = transport_connected
         self.subscribe = subscribe
         self.subscribe_hint = subscribe_hint
+        self.unsubscribe = unsubscribe
+        self.watch_history = watch_history
         if outgoing_sender_id is not None and outgoing_sender_id != spool.account_id:
             raise ValueError("outgoing account mismatch")
         self.outgoing_sender_id = outgoing_sender_id
         self.ready = False
         self.waiters = 0
+        self.transport_revision = None
 
     @property
     def ready(self):
@@ -83,6 +91,8 @@ class EventSocket:
 
     async def set_ready(self, value: bool):
         async with self.changed:
+            if value and not self._ready:
+                self.transport_revision = uuid4().hex
             self.ready = value
             self.changed.notify_all()
 
@@ -123,6 +133,10 @@ class EventSocket:
                     hint = username_hint(hint)
                     if "add_peer" not in args or self.subscribe_hint is None:
                         raise ValueError("invalid_request")
+                actions = {"add_peer", "remove_peer", "watch_history"}.intersection(args)
+                if len(actions) > 1:
+                    raise ValueError("invalid_request")
+                command_result = {}
                 if "add_peer" in args:
                     peer = args["add_peer"]
                     if type(peer) is not int or peer == 0:
@@ -136,7 +150,9 @@ class EventSocket:
                         # Keep the existing one-argument callback compatible.
                         async with asyncio.timeout(8):
                             if hint is None:
-                                await self.subscribe(peer)
+                                watermark = await self.subscribe(peer)
+                                if type(watermark) is int:
+                                    command_result["subscription"] = {"chat_id": peer, "watermark": watermark}
                             else:
                                 await self.subscribe_hint(peer, username_hint=hint)
                     except PeerSubscriptionError:
@@ -149,6 +165,29 @@ class EventSocket:
                         raise PeerSubscriptionError(
                             "peer_subscription_failed", phase
                         ) from None
+                if "remove_peer" in args:
+                    peer = args["remove_peer"]
+                    if type(peer) is not int or peer == 0 or self.unsubscribe is None:
+                        raise ValueError("invalid_request")
+                    phase = "subscription"
+                    async with asyncio.timeout(8):
+                        await self.unsubscribe(peer)
+                    command_result["removed_peer"] = peer
+                if "watch_history" in args:
+                    peer = args["watch_history"]
+                    minimum = args.get("after_message_id")
+                    if type(peer) is not int or peer == 0 or type(minimum) is not int or minimum < 0:
+                        raise ValueError("invalid_request")
+                    if self.watch_history is None or not self.ready:
+                        raise PeerSubscriptionError("subscription_unavailable", "admission")
+                    phase = "subscription"
+                    try:
+                        async with asyncio.timeout(8):
+                            command_result["history"] = await self.watch_history(peer, minimum)
+                    except (PeerSubscriptionError, asyncio.TimeoutError):
+                        raise
+                    except Exception:
+                        raise PeerSubscriptionError("peer_subscription_failed", phase) from None
                 phase = "event_wait"
                 async with self.changed:
                     result = self.spool.read(after, limit)
@@ -173,10 +212,14 @@ class EventSocket:
                         except asyncio.TimeoutError:
                             pass
                         result = self.spool.read(after, limit)
+                    result.update(command_result)
                     result["receiver_ready"] = self.ready
                     result["account_id"] = self.spool.account_id
                     result["peer_ids"] = sorted(self.spool.peers)
                     result["dynamic_peers"] = self.subscribe is not None
+                    if self.watch_history is not None:
+                        result["watched_peer_ids"] = sorted(self.spool.watched_peers())
+                        result["transport_revision"] = self.transport_revision
                     result["username_bootstrap"] = self.subscribe_hint is not None
                     if self.outgoing_sender_id is not None:
                         result["outgoing_sender_id"] = self.outgoing_sender_id

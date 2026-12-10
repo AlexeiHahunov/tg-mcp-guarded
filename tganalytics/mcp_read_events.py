@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sqlite3
 import stat
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
@@ -24,11 +25,12 @@ from tganalytics.infra.voice_telegram import require_voice_session
 logger = logging.getLogger(__name__)
 OWNER_REACTION = types.ReactionEmoji(OWNER_REACTION_EMOJI)
 CHANNEL_RECONCILE_PAGE = 200
+WATCH_HISTORY_LIMIT = 100
 
 
 class ReadEventHub:
     def __init__(self, ctx, socket_path: Path, account_id: int, watch_chats: set[int],
-                 *, voice=None):
+                 *, voice=None, watch_enabled=False):
         if account_id <= 0 or not watch_chats or any(
             utils.resolve_id(peer)[1] is not types.PeerChannel for peer in watch_chats
         ):
@@ -40,6 +42,9 @@ class ReadEventHub:
         self.account_id = account_id
         self.watch_chats = watch_chats
         self.voice = voice
+        self.watch_enabled = watch_enabled
+        self._watch_targets = {}
+        self._watch_lock = asyncio.Lock()
         self._channel_lock = asyncio.Lock()
         self._reaction_reads = asyncio.Semaphore(4)
         self._targets = {}
@@ -66,6 +71,7 @@ class ReadEventHub:
         return cls(
             ctx, Path(os.environ["TG_EVENT_SOCKET"].strip()).expanduser(),
             account_id, watch_chats, voice=voice,
+            watch_enabled=os.environ.get("TG_EVENT_DYNAMIC_WATCHES") == "1",
         )
 
     @asynccontextmanager
@@ -89,6 +95,9 @@ class ReadEventHub:
             self.socket = EventSocket(
                 self.spool, self._transport_ready,
                 outgoing_sender_id=self.account_id,
+                subscribe=self._watch_peer if self.watch_enabled else None,
+                unsubscribe=self._unwatch_peer if self.watch_enabled else None,
+                watch_history=self._watch_history if self.watch_enabled else None,
             )
             try:
                 server = await self.socket.start(self.socket_path)
@@ -104,6 +113,8 @@ class ReadEventHub:
                     if self._client is not None:
                         self._client.remove_event_handler(self._on_reaction)
                         self._client.remove_event_handler(self._on_channel_message)
+                        if self.watch_enabled:
+                            self._client.remove_event_handler(self._on_watch_message)
                         if self.voice is not None:
                             self._client.remove_event_handler(self._on_voice_message)
                     await self.ctx.release_session()
@@ -154,6 +165,8 @@ class ReadEventHub:
                 self._on_reaction, events.Raw((types.UpdateMessageReactions, types.UpdateEditMessage)),
             )
             client.add_event_handler(self._on_channel_message, events.NewMessage())
+            if self.watch_enabled:
+                client.add_event_handler(self._on_watch_message, events.NewMessage())
             if self.voice is not None:
                 client.add_event_handler(self._on_voice_message, events.NewMessage())
 
@@ -198,6 +211,83 @@ class ReadEventHub:
             if len(rows) < CHANNEL_RECONCILE_PAGE:
                 return
 
+    async def _watch_target(self, peer):
+        if peer not in self._watch_targets:
+            # Resolve the exact marked peer using the authenticated READ dialog cache.
+            # No username bootstrap or different Telegram client is used for watches.
+            self._watch_targets[peer] = await resolve_peer(self._client, peer, safe_call)
+        return self._watch_targets[peer]
+
+    async def _watch_peer(self, peer):
+        async with self._watch_lock:
+            if peer in self.spool.watched_peers():
+                return self.spool.watched_peers()[peer]
+            target = await self._watch_target(peer)
+            latest = await safe_call(self._client.get_messages, target, limit=1, operation_type="api")
+            return self.spool.watch_peer(peer, latest[0].id if latest else 0)
+
+    async def _unwatch_peer(self, peer):
+        async with self._watch_lock:
+            self.spool.unwatch_peer(peer)
+            self._watch_targets.pop(peer, None)
+
+    def _watch_message(self, peer, message):
+        if (not isinstance(message, types.Message) or utils.get_peer_id(message.peer_id) != peer
+                or message.out is True or message.sender_id in (None, 0, self.account_id)):
+            return None
+        reply = message.reply_to
+        parent = None
+        if isinstance(reply, types.MessageReplyHeader) and reply.reply_to_peer_id in (None, message.peer_id):
+            parent = reply.reply_to_msg_id
+        return {
+            "kind": "new_message", "chat_id": peer, "message_id": message.id,
+            "sender_id": message.sender_id, "outgoing": False,
+            "date": message.date.isoformat(), "reply_to_message_id": parent,
+            "has_media": message.media is not None,
+            "media_type": type(message.media).__name__ if message.media else None,
+            "watch_message": True,
+        }
+
+    async def _on_watch_message(self, event):
+        peer = event.chat_id
+        if peer in self.watch_chats or peer not in self.spool.watched_peers():
+            return
+        try:
+            if payload := self._watch_message(peer, event.message):
+                await self.socket.append(payload)
+        except (ValueError, OSError, TypeError, sqlite3.Error) as exc:
+            await self.socket.set_ready(False)
+            logger.warning("Watched Telegram message could not be recorded (%s)", type(exc).__name__)
+
+    async def _watch_history(self, peer, minimum):
+        if peer not in self.spool.watched_peers() and peer not in self.watch_chats:
+            raise PeerSubscriptionError("peer_unresolved")
+        target = await self._watch_target(peer)
+        rows = await safe_call(
+            self._client.get_messages, target, min_id=minimum, reverse=True,
+            limit=WATCH_HISTORY_LIMIT + 1, operation_type="api",
+        )
+        recovered = []
+        for message in sorted(rows[:WATCH_HISTORY_LIMIT], key=lambda item: item.id):
+            if not isinstance(message, types.Message) or message.id <= minimum:
+                continue
+            if peer in self.watch_chats:
+                if utils.get_peer_id(message.peer_id) != peer:
+                    continue
+                payload = self._channel_reply(peer, message)
+                if payload is not None:
+                    # Let the regular dispatcher verify the publication and transcribe media.
+                    await self.socket.append(payload)
+                    payload = {key: value for key, value in payload.items() if key != "text"}
+            else:
+                payload = self._watch_message(peer, message)
+            if payload is not None:
+                key = self.spool.message_key(payload)
+                event = self.spool.envelope(payload, 0, key, message.date.timestamp())
+                recovered.append(event)
+        return {"chat_id": peer, "after_message_id": minimum, "events": recovered,
+                "complete": len(rows) <= WATCH_HISTORY_LIMIT}
+
     async def _on_voice_message(self, event):
         await self.voice.observe(event, self._client, self.socket)
 
@@ -220,23 +310,25 @@ class ReadEventHub:
                 or utils.get_peer_id(message.peer_id) != peer):
             raise ValueError("channel message peer mismatch")
         if isinstance(message, types.Message):
-            await self._record_channel_reply(peer, message)
+            if payload := self._channel_reply(peer, message):
+                await self.socket.append(payload)
         self.spool.advance_checkpoint(peer, message.id)
 
-    async def _record_channel_reply(self, peer: int, message):
+    def _channel_reply(self, peer: int, message):
         sender = message.from_id
         reply = message.reply_to
         if (message.out is True and sender in (None, types.PeerUser(self.account_id))
                 and message.via_bot_id is None and getattr(message, "via_business_bot_id", None) is None
                 and message.fwd_from is None and isinstance(reply, types.MessageReplyHeader)
                 and reply.reply_to_msg_id and reply.reply_to_peer_id in (None, message.peer_id)):
-            await self.socket.append({
+            return {
                 "kind": "channel_owner_reply", "chat_id": peer, "message_id": message.id,
                 "sender_id": sender.user_id if sender is not None else None, "outgoing": True,
                 "reply_to_message_id": reply.reply_to_msg_id, "date": message.date.isoformat(),
                 "text": (message.message or "")[:4096], "has_media": message.media is not None,
                 "media_type": type(message.media).__name__ if message.media else None,
-            })
+            }
+        return None
 
     async def _on_reaction(self, update):
         if isinstance(update, types.UpdateEditMessage):

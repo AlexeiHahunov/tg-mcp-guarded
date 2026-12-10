@@ -255,9 +255,31 @@ class Registry:
         row = self.db.execute("SELECT stream_id,last_seq FROM stream_cursor").fetchone()
         return tuple(row) if row is not None else (None, 0)
 
-    def ingest(self, stream_id, last_seq, events):
+    def reserve_hermes_reactions(self, reactions):
+        """Choose the route before attempting an effect in the second database."""
+        accepted = []
+        with self.db:
+            for event, revision in reactions:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO dispatched_events "
+                    "(event_key,kind,chat_id,message_id,revision,status,updated_at) VALUES (?,?,?,?,?,?,?)",
+                    (event["event_key"], event["kind"], event["chat_id"], event["message_id"],
+                     revision, "routing_hermes", time.time()),
+                )
+                row = self.db.execute("SELECT status FROM dispatched_events WHERE event_key=?",
+                                      (event["event_key"],)).fetchone()
+                if row is not None and row["status"] == "routing_hermes":
+                    accepted.append(event)
+        return accepted
+
+    def ingest(self, stream_id, last_seq, events, *, routed_keys=()):
         now = time.time()
         with self.db:
+            self.db.executemany(
+                "UPDATE dispatched_events SET status='routed_hermes',updated_at=? "
+                "WHERE event_key=? AND status='routing_hermes'",
+                [(now, key) for key in routed_keys],
+            )
             self.db.executemany(
                 """INSERT OR IGNORE INTO dispatched_events
                 (event_key,kind,chat_id,message_id,revision,payload_json,updated_at)

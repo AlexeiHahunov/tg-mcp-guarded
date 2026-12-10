@@ -56,6 +56,7 @@ class FixtureTelegram:
         self.handlers = []
         self.dialogs = {}
         self.history = []
+        self.dm_history = []
         self.exact_reads = []
         self.history_reads = 0
         self.connects = 0
@@ -88,16 +89,21 @@ class FixtureTelegram:
         return types.User(id=self.account_id)
 
     async def get_input_entity(self, peer):
-        assert peer == CHAT_ID
+        if peer == OTHER.user_id:
+            return types.InputPeerUser(OTHER.user_id, 0)
+        if peer != CHAT_ID:
+            raise ValueError("fixture peer unresolved")
         return types.InputPeerChannel(CHANNEL.channel_id, 0)
 
     async def get_messages(self, peer, *, ids=None, limit=None, min_id=0, reverse=False):
         if ids is not None:
             self.exact_reads.append((peer, ids))
             return self.dialogs.get(ids)
-        assert utils.get_peer_id(peer) == CHAT_ID
+        marked = utils.get_peer_id(peer)
+        assert marked in (CHAT_ID, OTHER.user_id)
         self.history_reads += 1
-        rows = [message for message in self.history if message.id > min_id]
+        history = self.history if marked == CHAT_ID else self.dm_history
+        rows = [message for message in history if message.id > min_id]
         return sorted(rows, key=lambda message: message.id, reverse=not reverse)[:limit]
 
     async def catch_up(self):
@@ -477,3 +483,55 @@ def test_unsigned_channel_replies_are_opt_in(tmp_path):
     assert not spool.append(dict(payload, text="changed"))
     assert not spool.append(dict(payload, kind="new_message"))
     spool.close()
+
+
+@pytest.mark.asyncio
+async def test_dynamic_watch_scope_watermark_replay_and_unsubscribe(fixture):
+    hub, client, path = fixture
+    hub.watch_enabled = True
+    peer = OTHER.user_id
+
+    def dm(message_id, *, outgoing=False):
+        sender = types.PeerUser(ACCOUNT) if outgoing else OTHER
+        return types.Message(
+            id=message_id, peer_id=OTHER, from_id=sender, out=outgoing, date=now(),
+            reply_to=types.MessageReplyHeader(reply_to_msg_id=7), message="body is private",
+        )
+
+    client.dm_history = [dm(8)]
+    async with hub.run():
+        await wait_until(lambda: hub.socket.ready)
+        denied = await read_event_socket(str(path), add_peer=peer + 1)
+        assert denied["reason_code"] == "peer_unresolved"
+        registered = await read_event_socket(str(path), add_peer=peer)
+        assert registered["subscription"] == {"chat_id": peer, "watermark": 8}
+        assert registered["peer_ids"] == [CHAT_ID]
+        assert registered["watched_peer_ids"] == [peer]
+        first_revision = registered["transport_revision"]
+        client.dm_history.extend([dm(10, outgoing=True), dm(11)])
+        for message in client.dm_history[1:]:
+            await client.deliver(types.UpdateNewMessage(message, pts=message.id, pts_count=1))
+        pushed = await read_event_socket(str(path))
+        [event] = pushed["events"]
+        assert event["kind"] == "new_message" and event["message_id"] == 11
+        assert event["outgoing"] is False and "text" not in event
+        assert event["version"] == 1 and event["account_id"] == ACCOUNT
+        assert event["sender_id"] == peer and event["reply_to_message_id"] == 7
+        recovered = await read_event_socket(str(path), watch_history=peer, after_message_id=8)
+        [history] = recovered["history"]["events"]
+        assert history["event_key"] == event["event_key"] and history["seq"] == 0
+        assert recovered["history"]["complete"] is True
+
+    restarted = module.ReadEventHub(hub.ctx, path, ACCOUNT, {CHAT_ID}, watch_enabled=True)
+    async with restarted.run():
+        await wait_until(lambda: restarted.socket.ready)
+        after = await read_event_socket(str(path), add_peer=peer)
+        assert after["subscription"] == registered["subscription"]
+        assert after["transport_revision"] != first_revision
+        assert after["stream_id"] == registered["stream_id"]
+        removed = await read_event_socket(str(path), remove_peer=peer)
+        assert removed["watched_peer_ids"] == [] and removed["peer_ids"] == [CHAT_ID]
+        await client.deliver(types.UpdateNewMessage(dm(12), pts=12, pts_count=1))
+        assert not (await read_event_socket(str(path), after_seq=pushed["next_cursor"]))["events"]
+        history = await read_event_socket(str(path), watch_history=peer, after_message_id=8)
+        assert history["reason_code"] == "peer_unresolved"

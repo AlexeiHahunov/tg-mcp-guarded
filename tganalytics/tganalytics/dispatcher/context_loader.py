@@ -145,7 +145,7 @@ async def replied_material(registry, read, event):
     while 0 < message < child:
         material = registry.material_for_message(channel_id, message)
         if material:
-            return _with_summary_context(registry, material)
+            return dict(_with_summary_context(registry, material), matched_parent_message_id=message)
         exact = await exact_message(read, channel_id, message)
         if exact is None:
             break
@@ -163,7 +163,7 @@ async def replied_material(registry, read, event):
         ):
             material = registry.material_for_message(channel_id, message)
             if material:
-                return _with_summary_context(registry, material)
+                return dict(_with_summary_context(registry, material), matched_parent_message_id=message)
             raise DispatchError("replied_material_still_publishing")
         child, message = message, parent
     return None

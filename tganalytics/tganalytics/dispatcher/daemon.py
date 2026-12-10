@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from ..infra.event_socket import read_event_socket
-from . import diagnostic
+from . import DispatchError, diagnostic
 from .bb_runner import OPUS, SOL, ThreadUnavailable
 from .context_loader import (
     QUEUE_SUMMARY_TASK_KEY,
@@ -21,8 +21,9 @@ from .context_loader import (
     replied_material,
     utc_time,
 )
-from .mcp_client import tool_session
-from .publisher import publication_reference
+from .hermes_bridge import INBOUND, OWNER_REPLY, REACTION, VERSION, WatchRouter, hermes_material
+from .mcp_client import exact_message, tool_session
+from .publisher import channel_parent, publication_reference
 from .registry import json_data
 from .voice_reply import DEFAULT_ASR_URL, VoiceASRUnavailable, VoiceReplies
 
@@ -233,7 +234,8 @@ def _reply_prompt(event, material, presentation, transcript):
 
 
 class Dispatcher:
-    def __init__(self, registry, bb, *, socket, read_url, asr_url=DEFAULT_ASR_URL):
+    def __init__(self, registry, bb, *, socket, read_url, asr_url=DEFAULT_ASR_URL,
+                 hermes=None, legacy_reactions=False):
         self.registry = registry
         self.scope = registry.scope
         self.bb = bb
@@ -241,6 +243,9 @@ class Dispatcher:
         self.read_url = read_url
         self.voice_replies = VoiceReplies(asr_url)
         self.wakeup = asyncio.Event()
+        self.hermes = hermes
+        self.legacy_reactions = legacy_reactions
+        self.watches = WatchRouter(hermes, socket) if hermes is not None else None
 
     async def receive(self, timeout=30):
         known_stream, after = self.registry.cursor()
@@ -255,12 +260,17 @@ class Dispatcher:
         ):
             return False
         if stream != known_stream:
-            self.registry.ingest(stream, result["latest_seq"], [])
-            LOG.info("Attached to event stream tail")
+            if self.hermes is not None:
+                await self._gap(stream, after, "new_stream")
+            cursor = result.get("retention_floor", 0) if known_stream and self.hermes else result["latest_seq"]
+            self.registry.ingest(stream, cursor, [])
+            LOG.info("Attached to READ event stream")
         elif result.get("error") == "cursor_expired" or after < result.get(
             "retention_floor", 0
         ):
-            floor = result.get("retention_floor", result["oldest_seq"] - 1)
+            floor = result.get("retention_floor", max(0, (result.get("oldest_seq") or 1) - 1))
+            if self.hermes is not None:
+                await self._gap(stream, after, "cursor_expired")
             self.registry.ingest(stream, floor, [])
             LOG.warning(
                 "READ event stream retention gap; resuming from the oldest retained event"
@@ -268,23 +278,65 @@ class Dispatcher:
         elif result.get("error"):
             return False
         elif result["events"]:
-            accepted = []
+            accepted, reactions, ingress = [], [], []
             for event in result["events"]:
                 revision = event_revision(event, self.scope)
+                kind = event.get("kind")
+                if self.hermes is not None and kind == REACTION and revision is not None and not self.legacy_reactions:
+                    reactions.append((event, revision))
+                    continue
                 if revision is not None:
                     accepted.append((event, revision))
-            self.registry.ingest(stream, result["next_cursor"], accepted)
+                if self.hermes is not None and (
+                    (kind == INBOUND and event.get("watch_message") is True)
+                    or (kind == OWNER_REPLY and revision is not None)
+                ):
+                    ingress.append(event)
+            routed = self.registry.reserve_hermes_reactions(reactions) if reactions else []
+            if ingress or routed:
+                # The Hermes inbox is durable before the shared cursor advances.
+                await self.hermes.request("ingest", events=[*ingress, *routed])
+            self.registry.ingest(stream, result["next_cursor"], accepted,
+                                 routed_keys=[event["event_key"] for event in routed])
             self.wakeup.set()
         return result.get("receiver_ready", False)
+
+    async def _gap(self, stream, after, reason):
+        await self.hermes.request("ingest", events=[], gap={"stream_id": stream, "after_seq": after, "reason": reason})
+        self.watches.stream_gap()
 
     async def _receive_forever(self):
         while True:
             try:
                 if await self.receive():
                     continue
-            except (OSError, ValueError):
-                LOG.warning("READ event socket interrupted")
+            except (DispatchError, OSError, ValueError, asyncio.TimeoutError) as exc:
+                LOG.warning("READ event delivery interrupted (%s)", diagnostic(exc))
             await asyncio.sleep(1)
+
+    async def _ignore_hermes_reply(self, event):
+        if self.hermes is not None and event.get("version") == VERSION:
+            try:
+                await self.hermes.request("ignore_owner_reply", event=event)
+            except (DispatchError, OSError, asyncio.TimeoutError):
+                LOG.warning("Could not acknowledge an unrelated owner reply in Hermes")
+
+    async def _deliver_hermes_reply(self, read, event, material, transcript):
+        if self.hermes is None:
+            raise DispatchError("hermes_material_route_unavailable")
+        exact = await exact_message(read, self.scope.channel_id, event["message_id"])
+        if exact is None:
+            raise DispatchError("owner_reply_message_unavailable")
+        raw = exact["raw_message"]
+        author = raw.get("from_id")
+        if (raw.get("out") is not True or (author is not None and author.get("user_id") != self.scope.owner_id)
+                or channel_parent(raw, self.scope.channel_id) != event["reply_to_message_id"]):
+            raise DispatchError("owner_reply_message_identity_mismatch")
+        text = transcript or exact.get("text") or raw.get("message") or ""
+        await self.hermes.request(
+            "owner_reply", event=event, receipt=self.hermes.receipt(material),
+            matched_parent=material["matched_parent_message_id"], text=text[:16000],
+        )
 
     async def dispatch_next(self) -> bool:
         claimed = self.registry.claim()
@@ -293,6 +345,7 @@ class Dispatcher:
         event, attempts = claimed
         key = event["event_key"]
         starting = False
+        hermes_reply = False
         try:
             if event["kind"] == "owner_reaction":
                 async with tool_session(self.read_url) as read:
@@ -305,18 +358,26 @@ class Dispatcher:
                 if self.registry.is_publication_echo(
                     event, publication_reference(event.get("text"))
                 ):
+                    await self._ignore_hermes_reply(event)
                     self.registry.finish_dispatch(key, "ignored_echo")
                     return True
                 async with tool_session(self.read_url) as read:
                     material = await replied_material(self.registry, read, event)
                     if material is None:
+                        await self._ignore_hermes_reply(event)
                         self.registry.finish_dispatch(key, "ignored_unregistered")
                         return True
+                    hermes_reply = hermes_material(material["task_key"])
                     transcript = None
                     if event.get("has_media") is True:
                         transcript = await self.voice_replies.transcript(
                             read, event, self.scope, self.registry.directory
                         )
+                    if hermes_reply:
+                        await self._deliver_hermes_reply(read, event, material, transcript)
+                        self.registry.finish_dispatch(key, "routed_hermes")
+                        return True
+                await self._ignore_hermes_reply(event)
                 queue_summary = material["task_key"] == QUEUE_SUMMARY_TASK_KEY
                 thread_id = None
                 if queue_summary:
@@ -351,7 +412,7 @@ class Dispatcher:
             detail = diagnostic(exc)
             # MCP can wrap body exceptions in a task-group exception.
             asr_unavailable = detail == VoiceASRUnavailable.code
-            if not starting and (asr_unavailable or attempts < MAX_PREPARE_ATTEMPTS):
+            if not starting and ((asr_unavailable and not hermes_reply) or attempts < MAX_PREPARE_ATTEMPTS):
                 maximum_delay = 300 if asr_unavailable else 30
                 delay = min(maximum_delay, 2 ** min(attempts - 1, 9))
                 self.registry.retry_dispatch(key, delay)
@@ -383,5 +444,7 @@ class Dispatcher:
             self.registry.recover_dispatches()
             async with asyncio.TaskGroup() as tasks:
                 tasks.create_task(self._receive_forever())
+                if self.watches is not None:
+                    tasks.create_task(self.watches.run())
                 for _ in range(2):
                     tasks.create_task(self._work_forever())

@@ -22,6 +22,7 @@ from tganalytics.dispatcher import (  # noqa: E402
     TelegramScope,
     diagnostic,
 )
+from tganalytics.dispatcher.hermes_bridge import HermesBridge, hermes_material  # noqa: E402
 from tganalytics.dispatcher.publisher import KINDS, Draft, publish  # noqa: E402
 from tganalytics.dispatcher.registry import Registry  # noqa: E402
 
@@ -41,6 +42,7 @@ def parser():
     )
     cli.add_argument("--source-thread", default=os.environ.get("BB_THREAD_ID"))
     cli.add_argument("--task-key")
+    cli.add_argument("--hermes-bridge", type=Path, default=os.environ.get("TG_HERMES_BRIDGE") or None)
     cli.add_argument("--workspace", type=Path, default=Path.cwd())
     cli.add_argument(
         "--publish-key", help="Stable key to reuse after an interrupted publication"
@@ -89,6 +91,9 @@ def main():
         scope = TelegramScope.from_env()
         if args.channel is not None and args.channel != scope.channel_id:
             raise DispatchError("materials_channel_does_not_match_configuration")
+        hermes = None
+        if args.hermes_bridge and hermes_material(args.task_key) and not args.dry_run:
+            hermes = HermesBridge(args.hermes_bridge, scope)
         with Registry(args.state_dir, scope) as registry:
             result = asyncio.run(
                 publish(
@@ -98,6 +103,7 @@ def main():
                     actions_url=args.actions_url,
                     publish_key=key,
                     dry_run=args.dry_run,
+                    hermes=hermes,
                 )
             )
     except Exception as exc:

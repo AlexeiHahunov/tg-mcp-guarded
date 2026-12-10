@@ -20,6 +20,11 @@ VOICE_FIELDS = (
 
 
 OWNER_REACTION_EMOJI = "👾"
+EVENT_VERSION = 1
+WATCH_MESSAGE_FIELDS = (
+    "kind", "chat_id", "message_id", "sender_id", "outgoing", "date",
+    "reply_to_message_id", "has_media", "media_type", "watch_message",
+)
 
 
 def _fingerprint(fields: dict) -> str:
@@ -49,6 +54,7 @@ class EventSpool:
             CREATE TABLE IF NOT EXISTS seen (
                 event_key TEXT PRIMARY KEY, seen_order INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS checkpoints (peer INTEGER PRIMARY KEY, message_id INTEGER);
+            CREATE TABLE IF NOT EXISTS watched_peers (peer INTEGER PRIMARY KEY, watermark INTEGER NOT NULL);
         """)
         old = self.db.execute("SELECT value FROM meta WHERE key='binding'").fetchone()
         if old and restore_peers:
@@ -102,6 +108,32 @@ class EventSpool:
             self.db.execute("INSERT OR IGNORE INTO checkpoints VALUES (?,?)", (peer, message_id))
         self.peers.add(peer)
 
+    def watched_peers(self) -> dict[int, int]:
+        return dict(self.db.execute("SELECT peer,watermark FROM watched_peers"))
+
+    def watch_peer(self, peer: int, watermark: int) -> int:
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO watched_peers VALUES (?,?)", (peer, watermark))
+        return self.watched_peers()[peer]
+
+    def unwatch_peer(self, peer: int) -> None:
+        with self.db:
+            self.db.execute("DELETE FROM watched_peers WHERE peer=?", (peer,))
+
+    def message_key(self, payload: dict) -> str:
+        return _fingerprint({
+            "kind": payload["kind"], "account_id": self.account_id,
+            "chat_id": payload["chat_id"], "message_id": payload["message_id"],
+        })
+
+    def envelope(self, payload: dict, seq: int, key: str, received: float) -> dict:
+        return dict(
+            payload, version=EVENT_VERSION, account_id=self.account_id, stream_id=self.stream_id,
+            seq=seq, event_key=key, received_at=int(received),
+            date=payload.get("date") or payload.get("reaction_date"),
+            sender_id=payload.get("sender_id", payload.get("reactor_id")),
+        )
+
     def seed(self, peer: int, message_id: int):
         if peer not in self.peers:
             raise ValueError("peer outside scope")
@@ -131,6 +163,13 @@ class EventSpool:
             )
         if kind == "voice_message":
             return self.allow_voice_messages and self._accepts_voice(payload)
+        if kind == "new_message" and payload.get("watch_message") is True:
+            return (
+                peer in self.watched_peers()
+                and payload.get("outgoing") is False
+                and type(payload.get("sender_id")) is int
+                and payload["sender_id"] not in (0, self.account_id)
+            )
         if peer not in self.peers:
             return False
         outgoing = payload.get("outgoing")
@@ -195,6 +234,8 @@ class EventSpool:
         kind = payload.get("kind")
         if kind == "voice_message":
             payload = {field: payload[field] for field in VOICE_FIELDS}
+        elif kind == "new_message" and payload.get("watch_message") is True:
+            payload = {field: payload[field] for field in WATCH_MESSAGE_FIELDS}
         encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False)
         with self.db:
             if kind == "owner_reaction":
@@ -206,11 +247,8 @@ class EventSpool:
                     "kind": kind, "account_id": self.account_id, "chat_id": payload["chat_id"],
                     "message_id": payload["message_id"], "document_id": payload["document_id"],
                 })
-            elif kind == "channel_owner_reply":
-                key = _fingerprint({
-                    "kind": kind, "account_id": self.account_id,
-                    "chat_id": payload["chat_id"], "message_id": payload["message_id"],
-                })
+            elif kind == "channel_owner_reply" or payload.get("watch_message") is True:
+                key = self.message_key(payload)
             else:
                 key = hashlib.sha256(encoded.encode()).hexdigest()
             if self.db.execute(
@@ -221,7 +259,7 @@ class EventSpool:
                 "INSERT OR IGNORE INTO events(event_key,payload,received) VALUES (?,?,?)",
                 (key, encoded, time.time()),
             )
-            if kind not in {"owner_reaction", "voice_message"}:
+            if kind not in {"owner_reaction", "voice_message"} and not payload.get("watch_message"):
                 self.db.execute(
                     "INSERT INTO checkpoints VALUES (?,?) ON CONFLICT(peer) DO UPDATE SET "
                     "message_id=MAX(message_id, excluded.message_id)",
@@ -266,7 +304,7 @@ class EventSpool:
                 "stream_id": self.stream_id,
             }
         rows = self.db.execute(
-            "SELECT seq,event_key,payload FROM events WHERE seq>? ORDER BY seq LIMIT ?",
+            "SELECT seq,event_key,payload,received FROM events WHERE seq>? ORDER BY seq LIMIT ?",
             (after_seq, limit),
         ).fetchall()
         return {
@@ -274,7 +312,7 @@ class EventSpool:
             "retention_floor": int(floor[0]) if floor else 0,
             "history_truncated": bool(floor),
             "dedupe_capacity": self.max_events * 10,
-            "events": [dict(json.loads(p), seq=s, event_key=key) for s, key, p in rows],
+            "events": [self.envelope(json.loads(p), seq, key, received) for seq, key, p, received in rows],
             "next_cursor": rows[-1][0] if rows else after_seq,
             "latest_seq": high or 0,
             "oldest_seq": low or 0,
