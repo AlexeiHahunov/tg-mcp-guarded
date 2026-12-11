@@ -239,6 +239,28 @@ async def test_recent_reply_uses_exact_quote_and_conversation_budget(gateway):
 
 
 @pytest.mark.asyncio
+async def test_bot_source_requires_both_a_valid_signature_and_a_matching_live_grant(gateway):
+    source = "tgbot:1234567890:42"
+    gateway.agents.write_text(_agents(source=source), encoding="utf-8")
+    signed = gateway.token(owner_source_ref=source)
+    assert (await gateway.send(mandate_token=signed, dry_run=True))["success"]
+    assert (await gateway.send(mandate_token=gateway.token(), dry_run=True))[
+        "error_code"
+    ] == "target_outside_epic_mandate"
+    assert (await gateway.send(mandate_token=signed[:-1], dry_run=True))[
+        "error_code"
+    ] == "invalid_mandate_token"
+
+
+@pytest.mark.parametrize("source", ["tgbot:-12:42", "tgbot:12:0", "tgbot:12:9223372036854775808"])
+@pytest.mark.asyncio
+async def test_invalid_bot_source_is_rejected_even_with_a_signature(gateway, source):
+    gateway.agents.write_text(_agents(source=source), encoding="utf-8")
+    result = await gateway.send(mandate_token=gateway.token(owner_source_ref=source), dry_run=True)
+    assert result["error_code"] == "invalid_mandate_token"
+
+
+@pytest.mark.asyncio
 async def test_base64_key_and_inclusive_utc_expiry(gateway):
     gateway.key.write_bytes(base64.b64encode(KEY) + b"\n")
     gateway.agents.write_text(_agents(expiry=NOW.date().isoformat()), encoding="utf-8")

@@ -11,6 +11,8 @@ import hashlib
 import inspect
 import json
 
+from .message_reactions import reaction_fields
+
 
 class UnsupportedRichContent(ValueError):
     pass
@@ -129,9 +131,12 @@ async def full_message(manager, group, message_id):
     message = await _safe_api_call(manager.client.get_messages, entity, ids=message_id)
     if message is None or type(message).__name__ == "MessageEmpty":
         return {"success": False, "error_code": "message_not_found"}
+    if message.id != message_id:
+        return {"success": False, "error_code": "message_id_mismatch"}
     expected_peer = utils.get_peer_id(entity)
     if utils.get_peer_id(message.peer_id) != expected_peer:
         return {"success": False, "error_code": "message_peer_mismatch"}
+    reactions = reaction_fields(getattr(message, "reactions", None))
     rich = getattr(message, "rich_message", None)
     if rich is not None and getattr(rich, "part", False):
         from telethon.tl.functions.messages import GetRichMessageRequest
@@ -147,14 +152,14 @@ async def full_message(manager, group, message_id):
         rendered = projection(rich)
         return {"success": True, "message_id": message_id, "format": "rich",
                 "content_complete": True, **rendered, "raw_message": raw,
-                "rich_sha256": digest(rich)}
+                "rich_sha256": digest(rich), **reactions}
     if type(getattr(message, "media", None)).__name__ == "MessageMediaUnsupported":
         return {"success": False, "message_id": message_id,
                 "error_code": "unsupported_message_format", "content_complete": False,
-                "raw_message": raw}
+                "raw_message": raw, **reactions}
     return {"success": True, "message_id": message_id, "format": "text_or_media",
             "text": message.message or "", "content_complete": True,
-            "raw_message": raw}
+            "raw_message": raw, **reactions}
 
 
 async def discussion_root(manager, channel, post_id):

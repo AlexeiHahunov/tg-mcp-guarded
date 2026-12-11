@@ -1,13 +1,82 @@
 """Hermetic MCP reads: no Telegram session, credentials, or transport."""
 import json
+from datetime import datetime, timezone
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
+import pytest
 from mcp.server.fastmcp import FastMCP
-from telethon.tl.types import ReactionCustomEmoji, ReactionEmoji
+from telethon.tl.types import (
+    Message, MessageReactions, PeerUser, ReactionCount, ReactionCustomEmoji, ReactionEmoji,
+)
 
 from mcp_read_reactions import register_reaction_reads
+from tganalytics.domain.groups import GroupManager
+
+
+@pytest.mark.asyncio
+async def test_history_and_exact_mcp_reads_share_the_loaded_reaction_snapshot(monkeypatch):
+    import mcp_server_read as read
+
+    peer = PeerUser(42)
+    message = Message(
+        id=1128, peer_id=peer, from_id=peer, date=datetime(2026, 12, 11, tzinfo=timezone.utc),
+        message="fixture",
+    )
+
+    async def history(*_args, **_kwargs):
+        yield message
+
+    client = SimpleNamespace(
+        iter_messages=Mock(side_effect=history), get_messages=AsyncMock(return_value=message),
+    )
+    manager = GroupManager(client)
+    monkeypatch.setattr(manager, "_resolve_read_entity", AsyncMock(return_value=peer))
+    monkeypatch.setattr(read.ctx, "get_manager", AsyncMock(return_value=manager))
+
+    async def records():
+        history = await read.tg_get_messages("42", limit=1)
+        since = await read.tg_get_messages_since("42", cutoff_iso="2026-12-10", limit=1)
+        detail = await read.tg_get_full_message("42", message_id=1128)
+        assert detail["success"]
+        return [history["messages"][0], since["messages"][0], detail]
+
+    summary = [
+        {"kind": "emoji", "emoji": "❤‍🔥", "count": 2, "chosen": True},
+        {"kind": "emoji", "emoji": "👍", "count": 1, "chosen": False},
+        {"kind": "custom_emoji", "custom_emoji_id": 101, "count": 1, "chosen": True},
+    ]
+    message.reactions = MessageReactions(results=[
+        ReactionCount(ReactionEmoji("❤‍🔥"), 2, chosen_order=0),
+        ReactionCount(ReactionEmoji("👍"), 1),
+        ReactionCount(ReactionCustomEmoji(101), 1, chosen_order=1),
+    ])
+    for record in await records():
+        assert record["own_reactions"] == ["❤‍🔥"]
+        assert record["own_custom_emoji_ids"] == [101]
+        assert record["reactions_summary"] == summary
+        assert record["reactions_complete"] is True
+    assert client.iter_messages.call_count == 2
+    client.get_messages.assert_awaited_once_with(peer, ids=1128)
+
+    message.reactions.min = True
+    for record in await records():
+        assert record["own_reactions"] is None
+        assert record["own_custom_emoji_ids"] is None
+        assert record["reactions_complete"] is False
+        assert record["reactions_summary"] == [entry | {"chosen": None} for entry in summary]
+
+    message.reactions = MessageReactions(results=[ReactionCount(ReactionEmoji("❤‍🔥"), 1)])
+    for record in await records():
+        assert record["own_reactions"] == []
+        assert record["reactions_complete"] is True
+
+    message.reactions = None
+    for record in await records():
+        assert record["own_reactions"] == record["own_custom_emoji_ids"] == []
+        assert record["reactions_summary"] == []
+        assert record["reactions_complete"] is True
 
 
 class OwnReactions(unittest.IsolatedAsyncioTestCase):

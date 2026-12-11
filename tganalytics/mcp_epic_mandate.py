@@ -39,6 +39,7 @@ _HASH = re.compile(r"[a-f0-9]{64}")
 _OWNER_REF = re.compile(
     r"(?:tg|telegram):-?[1-9][0-9]{0,18}:[1-9][0-9]{0,18}|bb:owner:[^\s\x00-\x1f]{1,480}"
 )
+_BOT_OWNER_REF = re.compile(r"tgbot:([1-9][0-9]{0,18}):([1-9][0-9]{0,18})")
 _MAX_CONTEXT_BYTES = 128_000
 _INT64_MAX = (1 << 63) - 1
 _MANDATE_HEADER = (
@@ -134,6 +135,15 @@ def _matches(pattern, value):
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
+def _owner_ref(value):
+    if not isinstance(value, str):
+        return False
+    if _OWNER_REF.fullmatch(value):
+        return True
+    bot_ref = _BOT_OWNER_REF.fullmatch(value)
+    return bool(bot_ref and all(_positive_id(int(part)) for part in bot_ref.groups()))
+
+
 def _token_claims(token: str, key: bytes, now: float) -> dict:
     invalid = MandateDenied("invalid_mandate_token")
     if not isinstance(token, str) or len(token) > 4096:
@@ -162,7 +172,7 @@ def _token_claims(token: str, key: bytes, now: float) -> dict:
     if not (
         _matches(_SLUG, claims.get("epic_slug"))
         and _matches(_CARD_ID, claims.get("card_id"))
-        and _matches(_OWNER_REF, claims.get("owner_source_ref"))
+        and _owner_ref(claims.get("owner_source_ref"))
     ):
         raise invalid
     if not all(

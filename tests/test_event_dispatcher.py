@@ -551,6 +551,34 @@ def test_event_identity_preserves_direction_and_requires_owner():
 
 
 @pytest.mark.asyncio
+async def test_two_publisher_processes_wait_and_verify_each_post(tmp_path):
+    async with stand(tmp_path) as test:
+        test.tg.pause_send = True
+        first = asyncio.create_task(test.publish(
+            "--title", "Первый", "--kind", "brief", "--publish-key", "first",
+        ))
+        second = None
+        try:
+            await asyncio.wait_for(test.tg.send_effect.wait(), 4)
+            second = asyncio.create_task(test.publish(
+                "--title", "Второй", "--kind", "brief", "--publish-key", "second",
+            ))
+            done, _ = await asyncio.wait({second}, timeout=1)
+            assert not done
+            assert len(test.tg.sent) == 1
+        finally:
+            test.tg.resume_send.set()
+            await asyncio.gather(first, *([second] if second is not None else []))
+        rc1, one = first.result()
+        rc2, two = second.result()
+        assert rc1 == rc2 == 0
+        assert test.tg.sent == one["message_ids"] + two["message_ids"]
+        for material in (one, two):
+            stored = test.registry.publication(material["publish_key"])
+            assert stored["message_ids"] == material["message_ids"]
+
+
+@pytest.mark.asyncio
 async def test_publication_reply_opus_revision_and_early_echo(tmp_path):
     html = tmp_path / "deck.html"
     pdf = tmp_path / "deck.pdf"

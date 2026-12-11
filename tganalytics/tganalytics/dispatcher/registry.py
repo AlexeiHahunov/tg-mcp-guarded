@@ -111,14 +111,20 @@ class Registry:
         self.db.close()
 
     @contextmanager
-    def lock(self, name):
+    def lock(self, name, *, wait_seconds=0):
         path = self.directory / (name + ".lock")
         self._private_file(path)
         with path.open("rb") as handle:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise DispatchError(f"{name}_already_running") from None
+            deadline = time.monotonic() + wait_seconds
+            while True:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise DispatchError(f"{name}_already_running") from None
+                    time.sleep(min(remaining, 0.1))
             yield
 
     def _material(self, row):

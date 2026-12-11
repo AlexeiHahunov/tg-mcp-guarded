@@ -1,6 +1,7 @@
 """Check the local boundaries around non-idempotent Telegram and BB commands."""
 
 import stat
+import time
 
 import pytest
 
@@ -98,3 +99,18 @@ def test_registry_rejects_a_different_owner_or_channel(tmp_path):
                 DispatchError, match="materials_registry_scope_mismatch"
             ):
                 Registry(tmp_path / "state", scope)
+
+
+def test_publisher_lock_expires_after_its_wait_budget(tmp_path):
+    directory = tmp_path / "state"
+    with Registry(directory, SCOPE) as first, Registry(directory, SCOPE) as second:
+        with first.lock("publisher"):
+            start = time.monotonic()
+            with pytest.raises(DispatchError, match="publisher_already_running"):
+                with second.lock("publisher", wait_seconds=0.15):
+                    pytest.fail("publisher entered a lock held by another process")
+            assert time.monotonic() - start >= 0.15
+        with first.lock("dispatcher"):
+            with pytest.raises(DispatchError, match="dispatcher_already_running"):
+                with second.lock("dispatcher"):
+                    pytest.fail("second dispatcher entered the lock")

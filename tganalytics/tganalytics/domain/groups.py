@@ -14,6 +14,7 @@ from telethon.errors.rpcerrorlist import (
 from telethon.tl.types import Channel, Chat, User
 
 from tganalytics.infra.limiter import safe_call, smart_pause
+from tganalytics.infra.message_reactions import reaction_fields
 from tganalytics.infra.reply_budget import LocalQuotaExceeded
 
 # Настройка логирования
@@ -772,6 +773,7 @@ class GroupManager:
             "buttons": cls._message_buttons_to_records(msg),
         }
         record.update(cls._media_metadata(msg))
+        record.update(reaction_fields(getattr(msg, "reactions", None)))
         rich = getattr(msg, "rich_message", None)
         if rich is not None:
             from tganalytics.infra.rich_messages import projection, transport, digest

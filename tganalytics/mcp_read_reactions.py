@@ -6,14 +6,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from pydantic import Field
 from telethon.tl.types import PeerUser, ReactionCustomEmoji, ReactionEmoji
 
-
-def extract_own_reactions(reactions):
-    """Return selected TL reactions, or None when Telegram omits account state."""
-    if reactions is None:
-        return []
-    if getattr(reactions, "min", False):
-        return None
-    return [item.reaction for item in reactions.results if item.chosen_order is not None]
+from tganalytics.infra.message_reactions import extract_own_reactions
 
 
 def own_reaction_date(reactions, account_id: int, reaction):

@@ -369,7 +369,7 @@ async def publish(
             raise DispatchError("material_context_requires_regular_file") from None
         if not context_file.is_file():
             raise DispatchError("material_context_requires_regular_file")
-    with registry.lock("publisher"), tempfile.TemporaryDirectory(
+    with registry.lock("publisher", wait_seconds=55), tempfile.TemporaryDirectory(
         dir=registry.directory, prefix="stage-"
     ) as staging:
         directory = Path(staging)
