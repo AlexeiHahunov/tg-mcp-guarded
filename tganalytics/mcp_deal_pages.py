@@ -5,7 +5,7 @@ from datetime import datetime
 from hashlib import sha256
 
 from telethon import utils
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodWaitError, UsernameInvalidError, UsernameNotOccupiedError
 from telethon.tl.functions.messages import GetPinnedDialogsRequest
 from telethon.tl.types import (
     Channel, Chat, Document, Message, PeerUser, User,
@@ -40,10 +40,18 @@ def peer_kind(entity):
     return "excluded"
 
 
-async def resolve_peer(client, peer_id, account_id, *, kinds=("direct", "group")):
+async def resolve_peer(client, peer_id, account_id, *, kinds=("direct", "group"), username_hint=None):
     if type(peer_id) is not int or not peer_id or peer_id == account_id:
         raise ReadBlocked("exact_telegram_peer_required")
-    entity = await _safe_api_call(client.get_entity, peer_id, max_retries=0)
+    try:
+        entity = await _safe_api_call(client.get_entity, peer_id, max_retries=0)
+    except ValueError:
+        if username_hint is None:
+            raise
+        try:
+            entity = await _safe_api_call(client.get_entity, username_hint, max_retries=0)
+        except (ValueError, UsernameInvalidError, UsernameNotOccupiedError):
+            raise ReadBlocked("telegram_peer_unavailable") from None
     if utils.get_peer_id(entity) != peer_id or peer_kind(entity) not in kinds:
         raise ReadBlocked("telegram_peer_unavailable")
     return entity

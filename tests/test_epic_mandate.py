@@ -399,6 +399,32 @@ async def test_same_epic_mandate_does_not_authorize_another_account(gateway):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resolved_id", [PEER, ALLOWLISTED])
+async def test_first_contact_resolves_live_hint_but_keeps_exact_numeric_recipient(gateway, resolved_id):
+    hint = "@fixture_person"
+    gateway.agents.write_text(
+        _agents().replace("Синтетический адресат", f"Синтетический адресат, {hint}"),
+        encoding="utf-8",
+    )
+
+    def resolve(target):
+        if target == hint:
+            return User(resolved_id)
+        raise ValueError("unknown numeric peer")
+
+    gateway.client.get_entity.side_effect = resolve
+    result = await gateway.send()
+    assert [call.args[0] for call in gateway.client.get_entity.await_args_list] == [PEER, hint]
+    if resolved_id == PEER:
+        assert result["message_id"] == 700
+        gateway.transport.assert_awaited_once()
+    else:
+        assert result["error_code"] == "telegram_peer_unavailable"
+        assert result["requires_owner_gate"]
+        gateway.transport.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_unresolved_id_and_unguarded_audit_path_stop_delivery(gateway):
     gateway.client.get_entity.side_effect = ValueError("unresolved")
     assert (await gateway.send())["error_code"] == "telegram_peer_unavailable"

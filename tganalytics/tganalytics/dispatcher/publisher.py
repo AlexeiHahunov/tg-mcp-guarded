@@ -397,7 +397,22 @@ async def publish(
         if relay_to_hermes:
             if hermes is None:
                 raise DispatchError("hermes_material_route_unavailable")
-            await hermes.request("prepare_publication", publish_key=key, task_key=draft.task_key)
+            prepare = {"publish_key": key, "task_key": draft.task_key}
+            if not draft.task_key.startswith("hermes:epic:"):
+                drafts = [
+                    item
+                    for item in documents
+                    if item.original.name == "epic-draft.md"
+                    and item.original.parent.parent.name == "epic-draft"
+                ]
+                if drafts:
+                    if len(documents) != 1:
+                        raise DispatchError("epic_draft_requires_one_attachment")
+                    prepare["epic_draft"] = {
+                        "path": str(drafts[0].original),
+                        "sha256": drafts[0].sha256,
+                    }
+            await hermes.request("prepare_publication", **prepare)
         if previous is not None:
             if relay_to_hermes:
                 await hermes.request("register_publication", receipt=hermes.receipt(previous))

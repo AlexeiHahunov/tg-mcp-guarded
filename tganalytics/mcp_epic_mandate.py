@@ -55,6 +55,7 @@ _REVOCATION = re.compile(
     r"^[ \t]*(?:[-*][ \t]+)?Отозвать адресата:[ \t]*telegram:([0-9]{1,19})[ \t]*\r?$",
     re.IGNORECASE | re.MULTILINE,
 )
+_USERNAME_IN_LABEL = re.compile(r"(?<![\w@])@[A-Za-z][A-Za-z0-9_]{4,31}(?!\w)")
 
 _SENSITIVE = {
     "money": re.compile(
@@ -243,7 +244,7 @@ def _cells(line: str) -> tuple[str, ...]:
     return tuple(cell.strip() for cell in line[1:-1].split("|"))
 
 
-def _check_live_mandate(agents: str, decisions: str, claims: dict, today: date) -> None:
+def _check_live_mandate(agents: str, decisions: str, claims: dict, today: date) -> str | None:
     header = re.split(r"^[ \t]*#{2,6}[ \t]+", agents, maxsplit=1, flags=re.MULTILINE)[0]
     statuses = re.findall(
         r"^Статус:[ \t]*([^\r\n]+?)[ \t]*\r?$", header, flags=re.MULTILINE | re.IGNORECASE
@@ -280,7 +281,7 @@ def _check_live_mandate(agents: str, decisions: str, claims: dict, today: date) 
             break
         if len(cells) != len(_MANDATE_HEADER):
             raise outside
-        channel, address, _, purpose, autonomy, source_ref, until, status = cells
+        channel, address, label, purpose, autonomy, source_ref, until, status = cells
         if (
             channel != "telegram"
             or not re.fullmatch(r"[0-9]{1,19}", address)
@@ -289,10 +290,10 @@ def _check_live_mandate(agents: str, decisions: str, claims: dict, today: date) 
             continue
         if status == "revoked":
             raise MandateDenied("epic_context_changed_or_revoked")
-        matched.append((purpose, autonomy, source_ref, until, status))
+        matched.append((label, purpose, autonomy, source_ref, until, status))
     if len(matched) != 1:
         raise outside
-    purpose, autonomy, source_ref, until, status = matched[0]
+    label, purpose, autonomy, source_ref, until, status = matched[0]
     if (
         status != "active"
         or autonomy != claims["autonomy"]
@@ -310,9 +311,11 @@ def _check_live_mandate(agents: str, decisions: str, claims: dict, today: date) 
             raise outside from None
         if today > expiry:
             raise MandateDenied("mandate_expired")
+    hints = {name.lower() for name in _USERNAME_IN_LABEL.findall(label)}
+    return hints.pop() if len(hints) == 1 else None
 
 
-def _authorize(root: Path, secret: Path, token: str, slug: str, peer_id: int) -> dict:
+def _authorize(root: Path, secret: Path, token: str, slug: str, peer_id: int) -> tuple[dict, str | None]:
     now = time.time()
     claims = _token_claims(token, _secret_key(secret), now)
     if (
@@ -335,8 +338,8 @@ def _authorize(root: Path, secret: Path, token: str, slug: str, peer_id: int) ->
         texts = (agents.decode("utf-8"), decisions.decode("utf-8"))
     except (OSError, ValueError):
         raise MandateDenied("epic_context_changed_or_revoked") from None
-    _check_live_mandate(*texts, claims, datetime.fromtimestamp(now, timezone.utc).date())
-    return claims
+    username_hint = _check_live_mandate(*texts, claims, datetime.fromtimestamp(now, timezone.utc).date())
+    return claims, username_hint
 
 
 def _sensitive_categories(message: str) -> tuple[str, ...]:
@@ -436,7 +439,7 @@ def register_actions(api):
             _validate_request(
                 api, epic_slug, peer_id, message_text, operation_id, reply_to_message_id, dry_run
             )
-            claims = _authorize(root, key, mandate_token, epic_slug, peer_id)
+            claims, username_hint = _authorize(root, key, mandate_token, epic_slug, peer_id)
             categories = _sensitive_categories(message_text)
             if categories:
                 raise MandateDenied("sensitive_l3_blocked", categories=categories)
@@ -444,7 +447,7 @@ def register_actions(api):
             actor = claims["account_id"]
             try:
                 client, entity = await _direct_target(
-                    api["ctx"], actor, peer_id, reply_to_message_id
+                    api["ctx"], actor, peer_id, reply_to_message_id, username_hint=username_hint
                 )
             except ValueError:
                 raise MandateDenied("telegram_peer_unavailable") from None

@@ -9,6 +9,7 @@ import sys
 import time
 from argparse import Namespace
 from datetime import datetime, timezone
+from hashlib import sha256
 
 import pytest
 from starlette.responses import JSONResponse, Response
@@ -175,6 +176,32 @@ with pathlib.Path(__file__).with_suffix(".jsonl").open("a") as log:
     log.write(json.dumps(request) + "\\n")
 print(json.dumps({"ok": True, "watches": [], "now": 0}))
 """
+
+
+@pytest.mark.asyncio
+async def test_publisher_binds_epic_draft_to_staged_attachment_bytes(tmp_path):
+    async with stand(tmp_path) as test:
+        bridge = tmp_path / "bridge"
+        bridge.write_text(f"#!{sys.executable}\n" + BRIDGE)
+        bridge.chmod(0o700)
+        test.env["TG_HERMES_BRIDGE"] = str(bridge)
+        draft = tmp_path / "epic-draft/fixture/epic-draft.md"
+        draft.parent.mkdir(parents=True)
+        draft.write_text("# Fixture\n\nСтатус: черновик\n")
+        args = (
+            "--title", "Утверждение эпика", "--kind", "other", "--publish-key", "draft-1",
+            "--task-key", "hermes:t_1234abcd", "--file", str(draft),
+        )
+        rc, result = await test.publish(*args)
+        assert rc == 0, result
+        rc, duplicate = await test.publish(*args)
+        assert rc == 0 and duplicate["already_published"]
+        rows = [json.loads(line) for line in bridge.with_suffix(".jsonl").read_text().splitlines()]
+        prepared = [row for row in rows if row["operation"] == "prepare_publication"]
+        assert len(prepared) == 2 and prepared[0] == prepared[1]
+        assert prepared[0]["epic_draft"] == {
+            "path": str(draft.resolve()), "sha256": sha256(draft.read_bytes()).hexdigest(),
+        }
 
 
 @pytest.mark.asyncio

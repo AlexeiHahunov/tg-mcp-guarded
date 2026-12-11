@@ -127,9 +127,9 @@ def _delivery_effect(actor, peer, text, reply_to, *, file_sha256="", filename=No
             "file_sha256": file_sha256, "filename": filename}
 
 
-async def _direct_target(ctx, actor, peer, reply_to):
+async def _direct_target(ctx, actor, peer, reply_to, *, username_hint=None):
     client = await account_client(ctx, actor)
-    entity = await resolve_peer(client, peer, actor, kinds=("direct",))
+    entity = await resolve_peer(client, peer, actor, kinds=("direct",), username_hint=username_hint)
     account = (await _safe_api_call(client, GetFullUserRequest(entity))).full_user
     if account.id != peer or any(getattr(account, flag, None) for flag in
                                  ("blocked", "contact_require_premium", "send_paid_messages_stars")):
