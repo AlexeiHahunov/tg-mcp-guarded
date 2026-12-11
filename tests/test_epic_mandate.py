@@ -326,6 +326,30 @@ async def test_signed_claims_are_scoped_and_short_lived(gateway, changes, code):
         ("the amount is ＄２５０", "money"),
         ("SE35 5000 0000 0549 1000 0003", "money"),
         ("0000 0000 0000 0000", "money"),
+        ("какая стоимость обучения?", "money"),
+        ("сколько будет стоить обучение?", "money"),
+        ("назови цену за группу", "money"),
+        ("бюджет на проект 2 млн", "money"),
+        ("стоимость 300 тысяч за группу", "money"),
+        ("the price is 3k", "money"),
+        ("согласовали бюджет?", "money"),
+        ("пришли смету для группы", "money"),
+        ("обсудим прайс-лист", "money"),
+        ("есть варианты без скидок?", "money"),
+        ("пришли тарифы на обучение", "money"),
+        ("can we discuss pricing?", "money"),
+        ("what would it cost per person?", "money"),
+        ("what is the budget for the group?", "money"),
+        ("please send the quote", "money"),
+        ("could you offer a discount?", "money"),
+        ("what is the registration fee?", "money"),
+        ("предлагаю 300 тыс.", "money"),
+        ("предлагаю 300 тысяч за группу", "money"),
+        ("предлагаю 2,5 млн", "money"),
+        ("предлагаю 2 миллиона", "money"),
+        ("готовы обсудить 2 млрд", "money"),
+        ("we can do ３．５Ｋ", "money"),
+        ("we can do 2 million", "money"),
         ("подпиши договор", "commitment"),
         ("принимаем условия", "commitment"),
         ("we commit to delivering it", "commitment"),
@@ -343,6 +367,27 @@ async def test_sensitive_phrasing_never_reaches_transport(gateway, message, cate
     assert category in result["categories"]
     assert message not in json.dumps(result, ensure_ascii=False)
     gateway.client.get_me.assert_not_awaited()
+    gateway.transport.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message",
+    [
+        "встречаемся в центре в 11:30",
+        "обсудим ценность программы на встрече",
+        "стоит уточнить, сколько мест в аудитории",
+        "для мастер-класса нужна сметана и зелень",
+        "завтра 3 км пешком до офиса",
+        "по обучению: сколько человек в группе и какие даты удобны?",
+        "let's get coffee after a 3 km walk",
+        "thanks for the feedback on the costume, see you in room 3",
+    ],
+)
+async def test_ordinary_work_message_passes_l3_gate(gateway, message):
+    result = await gateway.send(message_text=message)
+    assert result["success"] and result["message_id"] == 700
+    gateway.transport.assert_awaited_once()
 
 
 @pytest.mark.asyncio

@@ -62,9 +62,16 @@ _SENSITIVE = {
         r"\b(?:деньг\w*|денег|денеж\w*|банк\w*|реквизит\w*|оплат\w*|плат[её]ж\w*|"
         r"предоплат\w*|оплач\w*|сч[её]т\s+(?:на|для)\s+оплат\w*|номер\w*\s+карт\w*|"
         r"(?:перевод\w*|переведи\w*|перечисл\w*)\s+(?:средств\w*|на\s+(?:карт\w*|сч[её]т\w*)|\d+)|"
+        r"цен(?:а|ы|е|у|ой|ою|ам|ами|ах)?|стоимост\w*|бюджет\w*|"
+        r"сколько\s+(?:это\s+)?(?:стоит|стоят|будет\s+стоить)|"
+        r"смет(?:а|ы|е|у|ой|ою|ам|ами|ах)?|прайс\w*|скид(?:к\w*|ок)|тариф\w*|"
         r"pay(?:s|ing|ment\w*)?|paid|invoice\w*|refund\w*|iban|swift\s+code|"
-        r"credit\s+card|card\s+number|bank\s+(?:account|details)|(?:wire|money)\s+transfer)\b|"
+        r"credit\s+card|card\s+number|bank\s+(?:account|details)|(?:wire|money)\s+transfer|"
+        r"pric(?:e[sd]?|ing)|cost(?:s|ed|ing)?|budget(?:s|ed|ing)?|quotes?|"
+        r"discount(?:s|ed|ing)?|fees?)\b|"
         r"[€₽$£]\s*\d|\d\s*(?:[€₽$£]|USD\b|EUR\b|RUB\b|GBP\b|руб(?:л\w*|\b)|евро\b|доллар\w*\b)|"
+        r"\b\d+(?:[.,]\d+)?\s*(?:тыс|тысяч(?:а|и|у|е|ей|ью|ам|ами|ах)?|млн|млрд|"
+        r"милли(?:он|ард)(?:а|ов|у|ом|е|ы|ам|ами|ах)?|k|thousands?|millions?|billions?)\b|"
         r"\b[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]){11,30}\b|\b\d{4}(?:[ -]?\d{4}){3}\b",
         re.IGNORECASE,
     ),
