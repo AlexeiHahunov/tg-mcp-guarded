@@ -57,6 +57,21 @@ _REVOCATION = re.compile(
 )
 _USERNAME_IN_LABEL = re.compile(r"(?<![\w@])@[A-Za-z][A-Za-z0-9_]{4,31}(?!\w)")
 
+_GROUPED_THOUSANDS = r"\d{1,3}(?:[ \t]+\d{3}|[.,]\d{3})+"
+_COUNT_OR_DURATION_UNIT = (
+    r"человека?|людей|участник(?:ов|а)?|слушател(?:ей|я)|студент(?:ов|а)?|места?|"
+    r"день|дня|дней|час(?:ов|а)?|минут[аы]?|секунд[аы]?|мин|сек|"
+    r"недел[ьи]|месяц(?:ев|а)?|год[а]?|лет|"
+    r"people|persons?|participants?|attendees?|students?|seats?|"
+    r"seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?|years?"
+)
+# Keep a grouped amount together and allow explicit counts and durations, including ranges.
+_BARE_AMOUNT = (
+    r"\b(?<!\d[.,])(?:{grouped}(?![ \t]+\d{{3}}(?!\d))|\d{{5,}})"
+    r"(?:[.,]\d+)?\b(?![.,]\d)"
+    r"(?!\s*(?:[-–—]\s*(?:{grouped}|\d+)(?:[.,]\d+)?\s*)?-?(?:{unit})\b)"
+).format(grouped=_GROUPED_THOUSANDS, unit=_COUNT_OR_DURATION_UNIT)
+
 _SENSITIVE = {
     "money": re.compile(
         r"\b(?:деньг\w*|денег|денеж\w*|банк\w*|реквизит\w*|оплат\w*|плат[её]ж\w*|"
@@ -65,13 +80,31 @@ _SENSITIVE = {
         r"цен(?:а|ы|е|у|ой|ою|ам|ами|ах)?|стоимост\w*|бюджет\w*|"
         r"сколько\s+(?:это\s+)?(?:стоит|стоят|будет\s+стоить)|"
         r"смет(?:а|ы|е|у|ой|ою|ам|ами|ах)?|прайс\w*|скид(?:к\w*|ок)|тариф\w*|"
+        r"ценник\w*|расцен(?:к\w*|ок)|поч[её]м|гонорар\w*|аванс\w*|заплат\w*|"
+        r"(?:по)?деш[её]вле|дорого(?:вато)?|(?:бес)?платн\w*|"
+        r"сумм(?:[ауы]|ой|ою|ам|ами|ах)?(?!\s+(?:балл\w*|очк\w*|чисел|часов|минут)\b)|"
+        r"(?:по|о|к)\s+сумме|ставк\w*(?!\s+на\b)|ставок|"
+        r"(?:ваш[ауи]|тво[яюи]|почасов\w*)\s+ставк\w*|"
+        r"сколько\s+(?:(?:вы|ты|они|обычно)\s+){0,3}бер(?:[её](?:те|шь|т|м)|ут)"
+        r"(?!\s+(?:человек|людей|участник\w*|(?:в\s+)?групп[уы]?)\b)|"
+        r"сколько\s+(?:\w+\s+){0,4}обойд(?:[её]тся|утся)|обойд(?:[её]тся|утся)\s+в\s+\d+|"
+        r"(?:выстав\w*|присл\w*|пришл\w*|вышл\w*|высл\w*|(?:при|вы)сыла\w*|отправ\w*|скин\w*)"
+        r"(?:[,\s]+(?:мне|нам|тебе|вам|пожалуйста|сразу|завтра|новый|итоговый)){0,3}"
+        r"[,\s]+сч[её]т[аы]?|"
         r"pay(?:s|ing|ment\w*)?|paid|invoice\w*|refund\w*|iban|swift\s+code|"
         r"credit\s+card|card\s+number|bank\s+(?:account|details)|(?:wire|money)\s+transfer|"
         r"pric(?:e[sd]?|ing)|cost(?:s|ed|ing)?|budget(?:s|ed|ing)?|quotes?|"
-        r"discount(?:s|ed|ing)?|fees?)\b|"
+        r"discount(?:s|ed|ing)?|fees?|deposits?|"
+        r"how\s+much(?:\s+(?:for|is|are|was|were|would|will|do|does|did)|(?=\s*(?:[?!]|$)))|"
+        r"(?:hourly|daily|weekly|monthly|flat|your|our|their|my)\s+rates?|rates?\s+per|"
+        r"what\s+(?:do|does|did|would|will)\s+\w+\s+charge|"
+        r"(?<!\bin )charg(?:e|es|ed|ing)(?=\s+(?:for\b|per\b|\d)))\b|"
+        r"\b(?:half|\d+(?:[.,]\d+)?(?:\s*%|\s+percent)?)\s+up[ -]?front\b|"
+        r"\bup[ -]?front\s+\d+(?:[.,]\d+)?\s*%|"
         r"[€₽$£]\s*\d|\d\s*(?:[€₽$£]|USD\b|EUR\b|RUB\b|GBP\b|руб(?:л\w*|\b)|евро\b|доллар\w*\b)|"
-        r"\b\d+(?:[.,]\d+)?\s*(?:тыс|тысяч(?:а|и|у|е|ей|ью|ам|ами|ах)?|млн|млрд|"
-        r"милли(?:он|ард)(?:а|ов|у|ом|е|ы|ам|ами|ах)?|k|thousands?|millions?|billions?)\b|"
+        r"\b\d+(?:[.,]\d+)?(?:к|\s*(?:тыс|тысяч(?:а|и|у|е|ей|ью|ам|ами|ах)?|млн|млрд|"
+        r"милли(?:он|ард)(?:а|ов|у|ом|е|ы|ам|ами|ах)?|k|thousands?|millions?|billions?))\b|"
+        f"{_BARE_AMOUNT}|"
         r"\b[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]){11,30}\b|\b\d{4}(?:[ -]?\d{4}){3}\b",
         re.IGNORECASE,
     ),
