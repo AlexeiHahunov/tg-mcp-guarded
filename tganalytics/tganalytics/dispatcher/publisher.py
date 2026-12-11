@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import DispatchError
-from .hermes_bridge import hermes_material
+from .hermes_bridge import NATIVE_PUBLICATION_PREFIX, hermes_material
 from .mcp_client import call, exact_message, tool_session
 from .registry import Registry, json_data
 
@@ -69,10 +69,14 @@ def channel_parent(raw: dict, channel_id: int) -> int:
     return value if type(value) is int and value > 0 else 0
 
 
-def _stage_files(files, directory):
+def _stage_files(files, directory, *, native_workspace=None):
     documents = []
     for part, supplied in enumerate(files):
         original = supplied.expanduser().resolve(strict=True)
+        if native_workspace is not None and (
+            original != supplied or not original.is_relative_to(native_workspace)
+        ):
+            raise DispatchError("artifact_outside_native_workspace")
         if not original.is_file():
             raise DispatchError("artifact_requires_regular_file")
         with original.open("rb") as source:
@@ -369,7 +373,12 @@ async def publish(
         dir=registry.directory, prefix="stage-"
     ) as staging:
         directory = Path(staging)
-        documents = _stage_files(draft.files, directory)
+        native_workspace = (
+            workspace
+            if publish_key and publish_key.startswith(NATIVE_PUBLICATION_PREFIX)
+            else None
+        )
+        documents = _stage_files(draft.files, directory, native_workspace=native_workspace)
         metadata = {
             "title": draft.title.strip(),
             "kind": draft.kind,

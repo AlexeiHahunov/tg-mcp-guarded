@@ -22,7 +22,12 @@ from tganalytics.dispatcher import (  # noqa: E402
     TelegramScope,
     diagnostic,
 )
-from tganalytics.dispatcher.hermes_bridge import HermesBridge, hermes_material  # noqa: E402
+from tganalytics.dispatcher.hermes_bridge import (  # noqa: E402
+    NATIVE_PUBLICATION_PREFIX,
+    HermesBridge,
+    StdioHermesBridge,
+    hermes_material,
+)
 from tganalytics.dispatcher.publisher import KINDS, Draft, publish  # noqa: E402
 from tganalytics.dispatcher.registry import Registry  # noqa: E402
 
@@ -42,7 +47,11 @@ def parser():
     )
     cli.add_argument("--source-thread", default=os.environ.get("BB_THREAD_ID"))
     cli.add_argument("--task-key")
-    cli.add_argument("--hermes-bridge", type=Path, default=os.environ.get("TG_HERMES_BRIDGE") or None)
+    bridge = cli.add_mutually_exclusive_group()
+    bridge.add_argument(
+        "--hermes-bridge", type=Path, default=os.environ.get("TG_HERMES_BRIDGE") or None
+    )
+    bridge.add_argument("--hermes-stdio", action="store_true", help=argparse.SUPPRESS)
     cli.add_argument("--workspace", type=Path, default=Path.cwd())
     cli.add_argument(
         "--publish-key", help="Stable key to reuse after an interrupted publication"
@@ -92,7 +101,16 @@ def main():
         if args.channel is not None and args.channel != scope.channel_id:
             raise DispatchError("materials_channel_does_not_match_configuration")
         hermes = None
-        if args.hermes_bridge and hermes_material(args.task_key) and not args.dry_run:
+        if args.hermes_stdio:
+            if not (
+                key
+                and key.startswith(NATIVE_PUBLICATION_PREFIX)
+                and hermes_material(args.task_key)
+                and not args.dry_run
+            ):
+                raise DispatchError("invalid_native_publication_arguments")
+            hermes = StdioHermesBridge(scope)
+        elif args.hermes_bridge and hermes_material(args.task_key) and not args.dry_run:
             hermes = HermesBridge(args.hermes_bridge, scope)
         with Registry(args.state_dir, scope) as registry:
             result = asyncio.run(
@@ -111,9 +129,11 @@ def main():
             json.dumps(
                 {"success": False, "error": diagnostic(exc), "publish_key": key}
             ),
-            file=sys.stderr,
+            file=sys.stdout if args.hermes_stdio else sys.stderr,
         )
         return 1
+    if args.hermes_stdio:
+        result = hermes.receipt(result) | {"already_published": result["already_published"]}
     print(
         json.dumps(
             dict(result, success=True, chat_id=scope.channel_id), ensure_ascii=False

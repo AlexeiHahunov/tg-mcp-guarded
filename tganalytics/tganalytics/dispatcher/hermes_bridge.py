@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 from pathlib import Path
 
 from ..infra.event_socket import read_event_socket
@@ -16,17 +17,15 @@ VERSION = 1
 INBOUND = "new_message"
 REACTION = "owner_reaction"
 OWNER_REPLY = "channel_owner_reply"
+NATIVE_PUBLICATION_PREFIX = "hops:"
 
 
 def hermes_material(task_key):
     return isinstance(task_key, str) and task_key.startswith("hermes:")
 
 
-class HermesBridge:
-    def __init__(self, executable: Path, scope):
-        if not executable.is_absolute() or not executable.is_file():
-            raise DispatchError("hermes_bridge_requires_absolute_executable")
-        self.executable = executable
+class _HermesBridge:
+    def __init__(self, scope):
         self.scope = scope
 
     async def request(self, operation, **fields):
@@ -34,6 +33,41 @@ class HermesBridge:
             "version": VERSION, "operation": operation, "account_id": self.scope.owner_id,
             "channel_id": self.scope.channel_id, **fields,
         }, ensure_ascii=False).encode()
+        output, returncode = await self._exchange(data)
+        try:
+            response = json.loads(output)
+        except ValueError:
+            response = None
+        if (
+            returncode != 0
+            or not isinstance(response, dict)
+            or response.get("ok") is not True
+        ):
+            code = response.get("error") if isinstance(response, dict) else None
+            errors = {
+                "Conflict": "hermes_bridge_conflict",
+                "FileNotFoundError": "hermes_bridge_configuration_missing",
+                "IntegrityError": "hermes_bridge_integrity_error",
+                "OperationalError": "hermes_bridge_sqlite_unavailable",
+                "ValueError": "hermes_bridge_invalid_request",
+            }
+            raise DispatchError(errors.get(code, "hermes_bridge_rejected_request"))
+        return response
+
+    def receipt(self, material):
+        return {key: material[key] for key in ("publish_key", "task_key", "material_id", "message_ids")} | {
+            "chat_id": self.scope.channel_id,
+        }
+
+
+class HermesBridge(_HermesBridge):
+    def __init__(self, executable: Path, scope):
+        super().__init__(scope)
+        if not executable.is_absolute() or not executable.is_file():
+            raise DispatchError("hermes_bridge_requires_absolute_executable")
+        self.executable = executable
+
+    async def _exchange(self, data):
         try:
             process = await asyncio.create_subprocess_exec(
                 str(self.executable), "request", stdin=asyncio.subprocess.PIPE,
@@ -53,26 +87,16 @@ class HermesBridge:
             if isinstance(exc, asyncio.TimeoutError):
                 raise DispatchError("hermes_bridge_timeout") from None
             raise
-        try:
-            response = json.loads(output)
-        except ValueError:
-            response = None
-        if process.returncode != 0 or not isinstance(response, dict) or response.get("ok") is not True:
-            code = response.get("error") if isinstance(response, dict) else None
-            errors = {
-                "Conflict": "hermes_bridge_conflict",
-                "FileNotFoundError": "hermes_bridge_configuration_missing",
-                "IntegrityError": "hermes_bridge_integrity_error",
-                "OperationalError": "hermes_bridge_sqlite_unavailable",
-                "ValueError": "hermes_bridge_invalid_request",
-            }
-            raise DispatchError(errors.get(code, "hermes_bridge_rejected_request"))
-        return response
+        return output, process.returncode
 
-    def receipt(self, material):
-        return {key: material[key] for key in ("publish_key", "task_key", "material_id", "message_ids")} | {
-            "chat_id": self.scope.channel_id,
-        }
+
+class StdioHermesBridge(_HermesBridge):
+    """Ask the supervising worker to prepare and register its own publication."""
+
+    async def _exchange(self, data):
+        sys.stdout.buffer.write(data + b"\n")
+        sys.stdout.buffer.flush()
+        return sys.stdin.buffer.readline(4096), 0
 
 
 class WatchRouter:
