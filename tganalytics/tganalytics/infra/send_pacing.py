@@ -9,7 +9,8 @@ Only Action MCP opts into this guard; upstream defaults to disabled.
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 import hashlib
 import json
 import math
@@ -28,6 +29,19 @@ except ImportError:  # pragma: no cover - enabled pacing fails closed
 
 
 T = TypeVar("T")
+_dispatch_check: ContextVar[Callable[[], None] | None] = ContextVar(
+    "outgoing_dispatch_check", default=None
+)
+
+
+@contextmanager
+def before_outgoing_dispatch(check: Callable[[], None]):
+    """Set a task-local authorization check for an outgoing message RPC."""
+    token = _dispatch_check.set(check)
+    try:
+        yield
+    finally:
+        _dispatch_check.reset(token)
 
 
 class SendPacingError(RuntimeError):
@@ -259,20 +273,29 @@ async def pace_outgoing_request(
     operation: Callable[[], Awaitable[T]],
 ) -> T:
     """Action-MCP caller gate: reject bulk sends, pace one real send RPC."""
+    check = _dispatch_check.get()
     try:
         count = outgoing_message_count(request)
     except SendPacingError:
-        if configured_min_interval() <= 0:
+        if check is None and configured_min_interval() <= 0:
             return await operation()
         raise
     if count == 0:
         return await operation()
     interval, directory, account = send_pacing_config()
-    if interval <= 0:
+    if interval <= 0 and check is None:
         return await operation()
     if count > 1:
         raise SendPacingError(
             "Bulk outgoing messages are blocked by account send pacing; "
             "send one message per request"
         )
-    return await SendPacer(directory, account, interval).dispatch(operation)
+
+    async def dispatch():
+        if check is not None:
+            check()
+        return await operation()
+
+    if interval <= 0:
+        return await dispatch()
+    return await SendPacer(directory, account, interval).dispatch(dispatch)

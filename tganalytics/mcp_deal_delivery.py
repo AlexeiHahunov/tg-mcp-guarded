@@ -121,6 +121,12 @@ def _receipt(api, operation, actor, peer):
         db.close()
 
 
+def _delivery_effect(actor, peer, text, reply_to, *, file_sha256="", filename=None):
+    return {"action": "send_deal_direct_message", "account_id": actor, "peer_id": peer,
+            "text": text, "reply_to_message_id": reply_to,
+            "file_sha256": file_sha256, "filename": filename}
+
+
 async def _direct_target(ctx, actor, peer, reply_to):
     client = await account_client(ctx, actor)
     entity = await resolve_peer(client, peer, actor, kinds=("direct",))
@@ -165,9 +171,8 @@ def register_actions(api):
             client, entity = await _direct_target(api["ctx"], expected_account_id, peer_id,
                                                   reply_to_message_id)
             document = _spool_file(file_path, file_sha256, int(api["MAX_FILE_MB"] * 1024**2)) if file_path else None
-            effect = {"action": "send_deal_direct_message", "account_id": expected_account_id,
-                      "peer_id": peer_id, "text": text, "reply_to_message_id": reply_to_message_id,
-                      "file_sha256": file_sha256, "filename": document.name if document else None}
+            effect = _delivery_effect(expected_account_id, peer_id, text, reply_to_message_id,
+                                      file_sha256=file_sha256, filename=document.name if document else None)
             effect_hash = api["_hash_payload"](effect)
             if _already_reserved(api, op, expected_account_id, peer_id, effect_hash):
                 return {"success": False, "error_code": "telegram_operation_reserved",

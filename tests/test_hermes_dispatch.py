@@ -112,11 +112,14 @@ async def test_reserved_reaction_survives_read_retention_and_route_switch(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_watch_history_precedes_timeout_and_handles_disconnect(monkeypatch):
+@pytest.mark.parametrize("hint,expected_hint", [(None, None), ("@external_peer", "external_peer"), ("?", None)])
+async def test_watch_history_precedes_timeout_and_handles_disconnect(monkeypatch, hint, expected_hint):
     from tganalytics.dispatcher import hermes_bridge
 
     relay = Relay()
     watch = {"watch_id": "w", "winner_key": None, "timeout_at": 100, "chat_id": CHAT, "after_message_id": 41}
+    if hint is not None:
+        watch["username_hint"] = hint
     watches = [watch]
     requests = []
     connected = True
@@ -131,6 +134,7 @@ async def test_watch_history_precedes_timeout_and_handles_disconnect(monkeypatch
         result = {"account_id": OWNER_ID, "receiver_ready": connected, "dynamic_peers": True,
                   "watched_peer_ids": list(subscribed), "transport_revision": "new-transport"}
         if "add_peer" in args:
+            assert args.get("username_hint") == expected_hint
             subscribed.add(args["add_peer"])
             result["subscription"] = {"chat_id": CHAT, "watermark": 49}
         if "watch_history" in args:

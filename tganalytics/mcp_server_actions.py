@@ -4390,6 +4390,8 @@ from mcp_channel_publishing import register_actions
 register_actions(globals())
 from mcp_deal_delivery import register_actions as register_deal_actions
 register_deal_actions(globals())
+from mcp_epic_mandate import register_actions as register_epic_actions
+register_epic_actions(globals())
 
 
 if __name__ == "__main__":

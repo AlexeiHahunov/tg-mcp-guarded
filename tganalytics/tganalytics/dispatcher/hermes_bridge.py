@@ -8,6 +8,7 @@ import logging
 from pathlib import Path
 
 from ..infra.event_socket import read_event_socket
+from ..infra.peer_subscription import PeerSubscriptionError, username_hint
 from . import DispatchError
 
 LOG = logging.getLogger(__name__)
@@ -101,7 +102,15 @@ class WatchRouter:
         unchecked = {watch["watch_id"] for watch in watches} - self.reconciled
         needs_deadline = due - self.deadline_checks.keys()
         if chat not in registered:
-            answer = await self._socket(add_peer=chat)
+            command = {"add_peer": chat}
+            for watch in watches:
+                if watch.get("username_hint") is not None:
+                    try:
+                        command["username_hint"] = username_hint(watch["username_hint"])
+                    except PeerSubscriptionError:
+                        continue
+                    break
+            answer = await self._socket(**command)
             ack = answer.get("subscription") or {}
             if ack.get("chat_id") != chat or type(ack.get("watermark")) is not int:
                 return {watch_id: "unavailable" for watch_id in due}
