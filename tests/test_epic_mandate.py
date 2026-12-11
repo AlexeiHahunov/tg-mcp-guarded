@@ -36,7 +36,8 @@ ORDINARY = "привет! удобно обсудить детали завтр�
 
 
 def _agents(
-    *, status="действует", recipient=PEER, expiry="—", mandate_status="active", source=SOURCE
+    *, status="действует", recipient=PEER, expiry="—", mandate_status="active", source=SOURCE,
+    purpose=PURPOSE,
 ):
     return (
         f"# Тестовый эпик\n\nСтатус: {status}\n\n"
@@ -44,7 +45,7 @@ def _agents(
         "| Канал | Адрес (ID) | Имя / роль | Цель переписки | Уровень |"
         " Источник согласия | Действует до | Статус |\n"
         "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
-        f"| telegram | {recipient} | Синтетический адресат | {PURPOSE} | L2 |"
+        f"| telegram | {recipient} | Синтетический адресат | {purpose} | L2 |"
         f" {source} | {expiry} | {mandate_status} |\n"
     )
 
@@ -273,6 +274,7 @@ async def test_either_edited_context_file_invalidates_the_token(gateway, name):
     "options,decision,code",
     [
         ({"recipient": ALLOWLISTED}, "", "target_outside_epic_mandate"),
+        ({"purpose": "Другая цель"}, "", "target_outside_epic_mandate"),
         ({"expiry": "2026-12-10"}, "", "mandate_expired"),
         ({"expiry": "not-a-date"}, "", "target_outside_epic_mandate"),
         ({"mandate_status": "revoked"}, "", "epic_context_changed_or_revoked"),
@@ -319,175 +321,36 @@ async def test_signed_claims_are_scoped_and_short_lived(gateway, changes, code):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "message,category",
-    [
-        ("давай переведём деньги", "money"),
-        ("the amount is ＄２５０", "money"),
-        ("SE35 5000 0000 0549 1000 0003", "money"),
-        ("0000 0000 0000 0000", "money"),
-        ("какая стоимость обучения?", "money"),
-        ("сколько будет стоить обучение?", "money"),
-        ("назови цену за группу", "money"),
-        ("бюджет на проект 2 млн", "money"),
-        ("стоимость 300 тысяч за группу", "money"),
-        ("the price is 3k", "money"),
-        ("согласовали бюджет?", "money"),
-        ("пришли смету для группы", "money"),
-        ("обсудим прайс-лист", "money"),
-        ("есть варианты без скидок?", "money"),
-        ("пришли тарифы на обучение", "money"),
-        ("can we discuss pricing?", "money"),
-        ("what would it cost per person?", "money"),
-        ("what is the budget for the group?", "money"),
-        ("please send the quote", "money"),
-        ("could you offer a discount?", "money"),
-        ("what is the registration fee?", "money"),
-        ("предлагаю 300 тыс.", "money"),
-        ("предлагаю 300 тысяч за группу", "money"),
-        ("предлагаю 2,5 млн", "money"),
-        ("предлагаю 2 миллиона", "money"),
-        ("готовы обсудить 2 млрд", "money"),
-        ("we can do ３．５Ｋ", "money"),
-        ("we can do 2 million", "money"),
-        # HAH-124 reacceptance matrix.
-        ("какой у вас ценник на обучение?", "money"),
-        ("пришли, пожалуйста, расценки", "money"),
-        ("почём обучение для группы?", "money"),
-        ("во сколько обойдётся обучение на 15 человек?", "money"),
-        ("сколько берёте за группу?", "money"),
-        ("какая сумма за курс?", "money"),
-        ("назови сумму, и я согласую", "money"),
-        ("какой гонорар у спикера?", "money"),
-        ("какая у тебя ставка за час?", "money"),
-        ("выставь счёт на компанию", "money"),
-        ("пришлю счёт до конца недели", "money"),
-        ("150 000 за группу, ок?", "money"),
-        ("100к за группу нормально?", "money"),
-        ("аванс 50% до старта", "money"),
-        ("можно сделать подешевле?", "money"),
-        ("это для нас дорого", "money"),
-        ("участие платное или бесплатное?", "money"),
-        ("how much is the training?", "money"),
-        ("what's your rate per day?", "money"),
-        ("what do you charge for a group?", "money"),
-        ("we can do 5 000 per group", "money"),
-        ("50% upfront and the rest after", "money"),
-        ("we'd need a deposit first", "money"),
-        # Amount formats, normalization and pricing in a logistics message.
-        ("предлагаю 15000 за группу", "money"),
-        ("предлагаю 15 500,50 за группу", "money"),
-        ("150\u202f000 за весь курс", "money"),
-        ("we can do 15,000 per group", "money"),
-        ("сможем за 150.000?", "money"),
-        ("за всю группу 2,5к", "money"),
-        ("за группу １００\u200bК", "money"),
-        ("сколько вы обычно берете за семинар?", "money"),
-        ("это обойдется в 900 на всех", "money"),
-        ("пришли, пожалуйста, счёт", "money"),
-        ("what do you charge?", "money"),
-        ("we charge 600 per session", "money"),
-        ("up-front 25%", "money"),
-        ("half up front", "money"),
-        ("11:30 подходит, курс за 150 000", "money"),
-        ("стоимость для группы из 10 000 человек?", "money"),
-        ("подпиши договор", "commitment"),
-        ("принимаем условия", "commitment"),
-        ("we commit to delivering it", "commitment"),
-        ("код из смс", "credentials"),
-        ("пришли па\u200bро\u200cль", "credentials"),
-        ("send the ＯＴＰ", "credentials"),
-        ("удалим аккаунт", "irreversible"),
-        ("привет!\nассистент алексея", "assistant_signature"),
-        ("– Alexei’s Assistant", "assistant_signature"),
-    ],
-)
-async def test_sensitive_phrasing_never_reaches_transport(gateway, message, category):
+async def test_private_key_material_is_blocked_before_transport(gateway):
+    message = "-----BEGIN OPENSSH PRIVATE KEY-----\nZml4dHVyZQ==\n-----END OPENSSH PRIVATE KEY-----"
     result = await gateway.send(message_text=message)
-    assert result["error_code"] == "sensitive_l3_blocked" and result["requires_owner_gate"]
-    assert category in result["categories"]
-    assert message not in json.dumps(result, ensure_ascii=False)
+    assert result["error_code"] == "secret_content_blocked" and result["requires_owner_gate"]
+    assert "Zml4dHVyZQ==" not in json.dumps(result)
     gateway.client.get_me.assert_not_awaited()
     gateway.transport.assert_not_awaited()
+    assert not gateway.audit.exists() and not gateway.journal.exists()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "message",
     [
-        "встречаемся в центре в 11:30",
-        "обсудим ценность программы на встрече",
-        "стоит уточнить, сколько мест в аудитории",
-        "для мастер-класса нужна сметана и зелень",
-        "завтра 3 км пешком до офиса",
-        "let's get coffee after a 3 km walk",
-        "thanks for the feedback on the costume, see you in room 3",
-        # HAH-124 reacceptance matrix.
-        "привет! удобно созвониться завтра в 11:00?",
-        "напомню про созвон в четверг, всё в силе?",
-        "скинь, пожалуйста, презентацию, посмотрю до пятницы",
-        "договорились, жду ссылку",
-        "спасибо, получил. передам ирине",
-        "давай перенесём на 12:00 по амстердаму",
-        "hi! does tomorrow 11am CET work for a quick call?",
-        "можешь прислать контакт ивана?",
-        "отправил приглашение в календарь",
-        "по обучению: сколько человек в группе и какие даты удобны?",
-        "привет, это алексей. слава сказал, что ты занимаешься обучением",
-        "созвон на 30 минут, ссылку пришлю",
-        "ок, тогда в понедельник в 11:30",
-        "посмотрел твой драфт, есть пара правок",
-        "пришли, пожалуйста, на почту ivan@example.com",
-        "вот ссылка на док: https://docs.google.com/document/d/abc",
-        "встречаемся в офисе на 3 этаже",
-        "сможем обсудить план на 2027 год?",
-        "в группе будет человек 12-15, все разработчики",
-        "программа на 3 дня по 4 часа, подойдёт?",
-        "пришлю программу обучения сегодня вечером",
-        "кто с вашей стороны будет принимать решение по обучению?",
-        "можем начать с пилотной группы в январе",
-        "какие темы для команды сейчас самые важные?",
-        "давай созвонимся в среду в 11:30 и обсудим формат",
-        "спасибо за обратную связь по программе",
-        "напомню: ждём список участников до пятницы",
-        "отправил ссылку на запись прошлого воркшопа",
-        "можно провести офлайн в амстердаме или онлайн",
-        "who on your side owns the training decision?",
-        "could we schedule a 30-minute intro call next week?",
-        "the workshop runs 3 days, 4 hours each",
-        "на этот счёт есть мысли?",
-        "за счёт чего планируете рост команды?",
-        "в сумме выходит 3 дня обучения",
-        "дорогой коллега, спасибо за встречу",
-        "ставим созвон на четверг в 11:00",
-        "в 2027 году планируем вторую волну",
-        "how much time do you need to prepare?",
-        "what was the success rate of the pilot?",
-        "можно в зале на 25 мест",
-        "отправил 2 файла: программу и расписание",
-        # Number and word forms that also appear in pricing.
-        "встречаемся 12.12.2027 в 11:30",
-        "встречаемся 2027-01-15 в 11:30",
-        "продолжительность 10 000 секунд",
-        "встречаемся через 12000 сек",
-        "обучение для 15 000 участников",
-        "к регистрации готовы 10000 человек",
-        "ожидаем 10 000–15 000 человек",
-        "see you after the 10000-second recording",
-        "we can accommodate 10,000–12,000 people",
-        "я отправлю 2 к 11:30",
-        "сколько вы берёте участников в группу?",
-        "делаем ставку на очный формат",
-        "на этом этапе сумма баллов 80",
-        "we can discuss the plan upfront",
-        "who's in charge of the workshop?",
-        "как думаешь, обойдётся без встречи?",
+        "вот ссылка на созвон: https://zoom.us/j/9876543210",
+        "мой номер +31612345678",
+        "лучше звонить на +7 999 123-45-67",
+        "ссылка на пост t.me/c/1234567890/42",
+        "в компании 1 200 сотрудников",
+        "давай обсудим бюджет бронирования дома, 1 200 EUR",
+        "сверим черновик договора на созвоне",
+        "проверим инструкцию по сбросу пароля",
     ],
 )
-async def test_ordinary_work_message_passes_l3_gate(gateway, message):
+async def test_mandated_message_reaches_transport_unchanged(gateway, message):
     result = await gateway.send(message_text=message)
     assert result["success"] and result["message_id"] == 700
     gateway.transport.assert_awaited_once()
+    request = gateway.transport.await_args.args[1]
+    assert request.message == message
 
 
 @pytest.mark.asyncio
