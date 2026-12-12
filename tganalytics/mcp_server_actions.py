@@ -12,7 +12,7 @@ import os
 import re
 import secrets
 import time
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -244,20 +244,31 @@ ALLOWED_TARGETS = _parse_allowlist(os.environ.get("TG_ACTIONS_ALLOWED_GROUPS", "
 VOICE_DELIVERY_ENABLED = os.environ.get("TG_VOICE_DELIVERY_MODE", "off") != "off"
 
 
+CALL_BROKER_ENABLED = os.environ.get("TG_CALL_BROKER_ENABLED") == "1"
+
+
 class ActionsMCP(FastMCP):
     def streamable_http_app(self):
         app = super().streamable_http_app()
-        if VOICE_DELIVERY_ENABLED:
-            from mcp_voice_delivery import voice_delivery_from_env
-
+        if VOICE_DELIVERY_ENABLED or CALL_BROKER_ENABLED:
             mcp_lifespan = app.router.lifespan_context
 
             @asynccontextmanager
             async def lifespan(http_app):
-                async with voice_delivery_from_env(
-                    ctx, actions_enabled=ACTIONS_ENABLED, unsafe_override=UNSAFE_OVERRIDE,
-                ), mcp_lifespan(http_app) as state:
-                    yield state
+                options = dict(actions_enabled=ACTIONS_ENABLED, unsafe_override=UNSAFE_OVERRIDE)
+                async with AsyncExitStack() as stack:
+                    if VOICE_DELIVERY_ENABLED:
+                        from mcp_voice_delivery import voice_delivery_from_env
+
+                        await stack.enter_async_context(voice_delivery_from_env(ctx, **options))
+                    if CALL_BROKER_ENABLED:
+                        from mcp_call_broker import call_broker_from_env
+
+                        await stack.enter_async_context(call_broker_from_env(
+                            ctx, check_target=_check_target_allowed, **options,
+                        ))
+                    async with mcp_lifespan(http_app) as state:
+                        yield state
 
             app.router.lifespan_context = lifespan
         return app
@@ -265,8 +276,8 @@ class ActionsMCP(FastMCP):
 
 ctx = MCPServerContext(
     allow_session_switch=ALLOW_SESSION_SWITCH, server_profile="actions",
-    keep_connected=VOICE_DELIVERY_ENABLED,
-    require_existing_auth=VOICE_DELIVERY_ENABLED,
+    keep_connected=VOICE_DELIVERY_ENABLED or CALL_BROKER_ENABLED,
+    require_existing_auth=VOICE_DELIVERY_ENABLED or CALL_BROKER_ENABLED,
 )
 mcp = ActionsMCP(SERVER_NAME)
 

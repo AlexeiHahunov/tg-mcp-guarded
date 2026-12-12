@@ -24,6 +24,7 @@ SOURCE_UNAVAILABLE = (
 
 def require_voice_session(role):
     """Use only the configured, existing session for this process."""
+    broker = role == "actions" and os.environ.get("TG_CALL_BROKER_ENABLED") == "1"
     expected = "owner_actions.session" if role == "actions" else "owner_ro.session"
     session = Path(os.environ.get("TG_SESSION_PATH", "")).expanduser()
     if (
@@ -31,7 +32,7 @@ def require_voice_session(role):
         or os.environ.get("TG_SESSION_LOCK_MODE") != "exclusive"
         or os.environ.get("TG_GLOBAL_RPS_MODE", "shared") != "shared"
         or os.environ.get("TG_ALLOW_SESSION_SWITCH", "0") != "0"
-        or os.environ.get("TG_RECEIVE_UPDATES", "0") != ("1" if role == "read" else "0")
+        or os.environ.get("TG_RECEIVE_UPDATES", "0") != ("1" if role == "read" or broker else "0")
         or not session.is_absolute()
         or session.name != expected
         or session.resolve().name != expected
