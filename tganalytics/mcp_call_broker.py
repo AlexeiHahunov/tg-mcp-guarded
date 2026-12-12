@@ -232,17 +232,20 @@ class SessionBroker:
             cooldown = (await asyncio.to_thread(get_rate_limiter().get_circuit_state))[
                 "remaining_seconds"
             ]
+            user = hello.get("user")
+            allowed = (
+                type(user) is int
+                and 0 < user < 10**18
+                and user != self.account
+                and bool(self.check_target(str(user))[0])
+            )
             if hello.get("probe") is True:
-                # A probe never opens a session or makes an RPC.
+                # Apply the same local policy without opening a session or making an RPC.
+                if "user" in hello:
+                    ready["recipient_allowed"] = allowed
                 await self._send(state, {**ready, "cooldown_secs": cooldown})
                 return
-            user = hello.get("user")
-            if (
-                type(user) is not int
-                or not 0 < user < 10**18
-                or user == self.account
-                or not self.check_target(str(user))[0]
-            ):
+            if not allowed:
                 raise BrokerError("recipient_not_allowed")
             if cooldown:
                 raise BrokerError("telegram_rate_limited")

@@ -141,6 +141,11 @@ async def test_guarded_lifespan_and_updates(monkeypatch, root):
             _, w, reply = await open_client(sock, **kwargs)
             w.close()
             assert reply["error"] == error
+        for target, expected in [(2, True), (3, False), (1, False), (True, False)]:
+            _, w, probe = await open_client(sock, probe=True, user=target)
+            w.close()
+            assert probe["recipient_allowed"] is expected
+        broker.owner_client.assert_not_called()
         fake.cooldown = 8
         _, w, probe = await open_client(sock, probe=True)
         w.close()
@@ -291,11 +296,24 @@ import asyncio, json, sys, telethon
 from telegram_broker import BrokerClient, pack, unpack
 from pytgcalls import PyTgCalls
 from pytgcalls.pytgcalls_session import PyTgCallsSession
-from telegram_audio import dispose_native
+from telegram_audio import dispose_native, TelegramCalls, ServiceError
+from pathlib import Path
 assert sys.version_info[:2] == (3,13) and telethon.__version__ == "1.45.0"
 items = [unpack(v) for v in json.load(sys.stdin)]
 async def run():
     PyTgCallsSession.notice_displayed=True
+    path=Path(sys.argv[1]).with_name("probe.token")
+    path.write_bytes(b"x"*43)
+    path.chmod(0o600)
+    provider=TelegramCalls({"socket":sys.argv[1],"token_file":path},None,None,None)
+    assert (await provider.probe())["connected"]
+    assert (await provider.preflight({"destination":"2"}))["recipient_allowed"]
+    try:
+        await provider.preflight({"destination":"3"})
+    except ServiceError as exc:
+        assert exc.code == "recipient_not_allowed"
+    else:
+        raise AssertionError("unapproved Telegram recipient passed preflight")
     client=BrokerClient(sys.argv[1],"x"*43,2)
     await client.connect()
     native=PyTgCalls(client,workers=2)
